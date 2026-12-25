@@ -275,6 +275,9 @@ export async function createPulseServer() {
         sourceFilter: z.string().optional().describe("Optional source glob filter, e.g. 'upstream:github' or 'webhook'."),
         scopeFilter: z.enum(["all", "root_only"]).optional().describe("'all' receives global/root/targeted events; 'root_only' restricts global events to the same root conversation tree."),
         deliveryMode: z.enum(["both", "hook", "wake"]).optional().describe("How events are delivered: 'both' (hook inject + UI wake), 'hook' (hooks/CLI only), or 'wake' (UI sendMessage only)."),
+        minPriority: z.enum(["normal", "urgent"]).optional().describe("Set 'urgent' to drop normal-priority events before queueing."),
+        coalesce: z.boolean().optional().describe("Fold pending bursts with the same (topic, source) into the latest event with [xN] count on delivery."),
+        once: z.boolean().optional().describe("Auto-disable this subscription atomically on the first matching event."),
         maxBatch: z.number().int().min(1).max(50).optional().describe("Max events per injection batch."),
         sessionId: z.string().optional().describe("Optional fallback session ID when hooks are inactive."),
         ...hiddenContextSchema,
@@ -291,10 +294,22 @@ export async function createPulseServer() {
           sourceFilter: args.sourceFilter,
           scopeFilter: args.scopeFilter,
           deliveryMode: args.deliveryMode as DeliveryMode | undefined,
+          minPriority: args.minPriority as EventPriority | undefined,
+          coalesce: args.coalesce,
+          once: args.once,
           maxBatch: args.maxBatch,
         });
+        const flags = [
+          `mode=${sub.deliveryMode}`,
+          `scope=${sub.scopeFilter}`,
+          sub.minPriority === "urgent" ? "minPriority=urgent" : "",
+          sub.coalesce ? "coalesce=true" : "",
+          sub.once ? "once=true" : "",
+        ]
+          .filter(Boolean)
+          .join(", ");
         return ok(
-          `Subscribed ${sub.id} for session ${sub.sessionId} (root=${sub.rootSessionId}) to "${sub.topicPattern}" [mode=${sub.deliveryMode}, scope=${sub.scopeFilter}].`,
+          `Subscribed ${sub.id} for session ${sub.sessionId} (root=${sub.rootSessionId}) to "${sub.topicPattern}" [${flags}].`,
           { subscription: sub },
         );
       } catch (err) {
@@ -357,10 +372,16 @@ export async function createPulseServer() {
           includeDisabled: args.includeDisabled ?? false,
         });
         const lines = subs.length
-          ? subs.map(
-              (s) =>
-                `- ${s.id}: topic="${s.topicPattern}" mode=${s.deliveryMode} enabled=${s.enabled} session=${s.sessionId}`,
-            )
+          ? subs.map((s) => {
+              const extra = [
+                s.minPriority === "urgent" ? "urgent-only" : "",
+                s.coalesce ? "coalesce" : "",
+                s.once ? "once" : "",
+              ]
+                .filter(Boolean)
+                .join(",");
+              return `- ${s.id}: topic="${s.topicPattern}" mode=${s.deliveryMode}${extra ? ` [${extra}]` : ""} enabled=${s.enabled} session=${s.sessionId}`;
+            })
           : ["(no subscriptions)"];
         return ok(lines.join("\n"), {
           sessionId: ctx.sessionId,
@@ -449,7 +470,7 @@ export async function createPulseServer() {
           ? deliveries
               .map(
                 (d) =>
-                  `- #${d.eventId} [${d.priority}] ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`,
+                  `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`,
               )
               .join("\n")
           : `No pending events for session ${ctx.sessionId}.`;
@@ -507,7 +528,7 @@ export async function createPulseServer() {
             const text = matched
               .map(
                 (d) =>
-                  `- #${d.eventId} [${d.priority}] ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`,
+                  `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`,
               )
               .join("\n");
             return ok(`Received ${matched.length} event(s):\n${text}`, {
@@ -899,6 +920,9 @@ export async function createPulseServer() {
         sourceFilter: z.string().optional(),
         scopeFilter: z.enum(["all", "root_only"]).optional(),
         deliveryMode: z.enum(["both", "hook", "wake"]).optional(),
+        minPriority: z.enum(["normal", "urgent"]).optional(),
+        coalesce: z.boolean().optional(),
+        once: z.boolean().optional(),
         enabled: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
@@ -916,6 +940,9 @@ export async function createPulseServer() {
             sourceFilter: args.sourceFilter,
             scopeFilter: args.scopeFilter,
             deliveryMode: args.deliveryMode as DeliveryMode | undefined,
+            minPriority: args.minPriority as EventPriority | undefined,
+            coalesce: args.coalesce,
+            once: args.once,
           });
           return ok(`created ${sub.id}`, { subscription: sub });
         }

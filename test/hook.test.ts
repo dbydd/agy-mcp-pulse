@@ -203,3 +203,73 @@ test("Stop hook continues once on urgent pending event when fullyIdle and not al
   });
   assert.equal(secondStop.decision, "allow");
 });
+
+test("Hook formats coalesced bursts as [xN] and honors minPriority in PostToolUse interest check", () => {
+  const isoDir = mkdtempSync(path.join(tmpdir(), "mcp-pulse-hook-filter-"));
+  try {
+    const store = new PulseStore(isoDir);
+    try {
+      store.subscribe({
+        sessionId: "sess_urgent_hook",
+        rootSessionId: "sess_urgent_hook",
+        topicPattern: "mcp.tool.*",
+        minPriority: "urgent",
+      });
+      store.subscribe({
+        sessionId: "sess_burst",
+        rootSessionId: "sess_burst",
+        topicPattern: "watch.tick",
+        coalesce: true,
+      });
+      store.publishEvent({ topic: "watch.tick", source: "w1", scope: "session", targetSessionId: "sess_burst", payload: { seq: 1 } });
+      store.publishEvent({ topic: "watch.tick", source: "w1", scope: "session", targetSessionId: "sess_burst", payload: { seq: 2 } });
+      store.publishEvent({ topic: "watch.tick", source: "w1", scope: "session", targetSessionId: "sess_burst", payload: { seq: 3 } });
+    } finally {
+      store.close();
+    }
+
+    // Normal MCP completion should NOT be recorded when only urgent-only subscriber exists.
+    const postRes = spawnSync(process.execPath, [HOOK_BIN], {
+      input: JSON.stringify({
+        hookEventName: "PostToolUse",
+        conversationId: "sess_urgent_hook",
+        rootConversationId: "sess_urgent_hook",
+        toolCall: { id: "t1", name: "call_mcp_tool", args: { ServerName: "demo", ToolName: "ok_tool", Arguments: {} } },
+        result: "fine",
+      }),
+      encoding: "utf8",
+      cwd: PLUGIN_ROOT,
+      env: { ...process.env, MCP_PULSE_DATA_DIR: isoDir },
+    });
+    assert.equal(postRes.status, 0);
+
+    const storeCheck = new PulseStore(isoDir);
+    try {
+      const mcpEvents = storeCheck.listRecentEvents(20).filter((e) => e.topic.startsWith("mcp.tool."));
+      assert.equal(mcpEvents.length, 0);
+    } finally {
+      storeCheck.close();
+    }
+
+    // PreInvocation for sess_burst emits [x3] with latest payload seq=3.
+    const burstRes = spawnSync(process.execPath, [HOOK_BIN], {
+      input: JSON.stringify({
+        hookEventName: "PreInvocation",
+        conversationId: "sess_burst",
+        rootConversationId: "sess_burst",
+      }),
+      encoding: "utf8",
+      cwd: PLUGIN_ROOT,
+      env: { ...process.env, MCP_PULSE_DATA_DIR: isoDir },
+    });
+    assert.equal(burstRes.status, 0);
+    const burstOut = JSON.parse(burstRes.stdout.trim()) as {
+      injectSteps: Array<{ systemMessage: { systemMessage: string } }>;
+    };
+    assert.equal(burstOut.injectSteps.length, 1);
+    assert.match(burstOut.injectSteps[0]!.systemMessage.systemMessage, /\[x3\] watch\.tick/);
+    assert.match(burstOut.injectSteps[0]!.systemMessage.systemMessage, /"seq":3/);
+  } finally {
+    rmSync(isoDir, { recursive: true, force: true });
+  }
+});

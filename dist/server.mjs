@@ -29366,6 +29366,9 @@ var PulseStore = class {
         source_filter TEXT,
         scope_filter TEXT NOT NULL DEFAULT 'all',
         delivery_mode TEXT NOT NULL DEFAULT 'both',
+        min_priority TEXT NOT NULL DEFAULT 'normal',
+        coalesce INTEGER NOT NULL DEFAULT 0,
+        once INTEGER NOT NULL DEFAULT 0,
         max_batch INTEGER NOT NULL DEFAULT 8,
         enabled INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
@@ -29427,6 +29430,24 @@ var PulseStore = class {
         UNIQUE(upstream, uri)
       );
     `);
+    const subCols = new Set(
+      this.db.prepare(`PRAGMA table_info(subscriptions)`).all().map((c) => c.name)
+    );
+    if (!subCols.has("min_priority")) {
+      this.db.exec(
+        `ALTER TABLE subscriptions ADD COLUMN min_priority TEXT NOT NULL DEFAULT 'normal';`
+      );
+    }
+    if (!subCols.has("coalesce")) {
+      this.db.exec(
+        `ALTER TABLE subscriptions ADD COLUMN coalesce INTEGER NOT NULL DEFAULT 0;`
+      );
+    }
+    if (!subCols.has("once")) {
+      this.db.exec(
+        `ALTER TABLE subscriptions ADD COLUMN once INTEGER NOT NULL DEFAULT 0;`
+      );
+    }
   }
   close() {
     this.db.close();
@@ -29509,6 +29530,9 @@ var PulseStore = class {
     const sourceFilter = input.sourceFilter?.trim() || null;
     const scopeFilter = input.scopeFilter ?? "all";
     const deliveryMode = input.deliveryMode ?? "both";
+    const minPriority = input.minPriority === "urgent" ? "urgent" : "normal";
+    const coalesce = input.coalesce ? 1 : 0;
+    const once = input.once ? 1 : 0;
     const maxBatch = Math.max(1, Math.min(50, input.maxBatch ?? 8));
     this.upsertSession({ sessionId: input.sessionId, rootSessionId });
     const existing = this.db.prepare(
@@ -29521,15 +29545,17 @@ var PulseStore = class {
     if (existing) {
       this.db.prepare(
         `UPDATE subscriptions
-           SET root_session_id = ?, delivery_mode = ?, max_batch = ?, enabled = 1, updated_at = ?
+           SET root_session_id = ?, delivery_mode = ?, min_priority = ?,
+               coalesce = ?, once = ?, max_batch = ?, enabled = 1, updated_at = ?
            WHERE id = ?`
-      ).run(rootSessionId, deliveryMode, maxBatch, now, id);
+      ).run(rootSessionId, deliveryMode, minPriority, coalesce, once, maxBatch, now, id);
     } else {
       this.db.prepare(
         `INSERT INTO subscriptions (
              id, session_id, root_session_id, topic_pattern, source_filter,
-             scope_filter, delivery_mode, max_batch, enabled, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+             scope_filter, delivery_mode, min_priority, coalesce, once, max_batch,
+             enabled, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
       ).run(
         id,
         input.sessionId,
@@ -29538,6 +29564,9 @@ var PulseStore = class {
         sourceFilter,
         scopeFilter,
         deliveryMode,
+        minPriority,
+        coalesce,
+        once,
         maxBatch,
         now,
         now
@@ -29591,6 +29620,9 @@ var PulseStore = class {
       sourceFilter: row.source_filter ? String(row.source_filter) : null,
       scopeFilter: row.scope_filter === "root_only" ? "root_only" : "all",
       deliveryMode: row.delivery_mode === "hook" || row.delivery_mode === "wake" ? row.delivery_mode : "both",
+      minPriority: row.min_priority === "urgent" ? "urgent" : "normal",
+      coalesce: Number(row.coalesce ?? 0) === 1,
+      once: Number(row.once ?? 0) === 1,
       maxBatch: Number(row.max_batch ?? 8),
       enabled: Number(row.enabled) === 1,
       createdAt: Number(row.created_at),
@@ -29599,6 +29631,7 @@ var PulseStore = class {
   }
   subscriptionMatchesEvent(sub, event) {
     if (!sub.enabled) return false;
+    if (sub.minPriority === "urgent" && event.priority !== "urgent") return false;
     if (!matchPattern(sub.topicPattern, event.topic)) return false;
     if (sub.sourceFilter && !matchPattern(sub.sourceFilter, event.source)) return false;
     if (event.scope === "session") {
@@ -29666,11 +29699,17 @@ var PulseStore = class {
         `INSERT OR IGNORE INTO deliveries (event_id, subscription_id, session_id, status)
          VALUES (?, ?, ?, 'pending')`
       );
+      const disableOnceSub = this.db.prepare(
+        `UPDATE subscriptions SET enabled = 0, updated_at = ? WHERE id = ?`
+      );
       for (const sub of activeSubs) {
         if (!this.subscriptionMatchesEvent(sub, event)) continue;
         insertDelivery.run(eventId, sub.id, sub.sessionId);
         matchedSubscriptionIds.push(sub.id);
         matchedSessions.add(sub.sessionId);
+        if (sub.once) {
+          disableOnceSub.run(now, sub.id);
+        }
       }
       this.db.prepare(
         `DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)`
@@ -29723,25 +29762,52 @@ var PulseStore = class {
     if (deliveryModes.length === 0) return [];
     const modePlaceholders = deliveryModes.map(() => "?").join(", ");
     return this.runInTx(() => {
-      const scanLimit = topicPattern ? Math.max(limit * 5, 50) : limit;
+      const scanLimit = Math.max(limit * 20, 200);
       const candidateRows = this.db.prepare(
         `SELECT
              d.id AS delivery_id, d.event_id, d.subscription_id, d.session_id,
              d.status, d.channel, d.claimed_at, d.acked_at,
+             s.coalesce AS sub_coalesce,
              e.topic, e.source, e.priority, e.scope, e.payload_json, e.created_at
            FROM deliveries d
            JOIN events e ON e.id = d.event_id
            JOIN subscriptions s ON s.id = d.subscription_id
            WHERE d.session_id = ?
              AND d.status = 'pending'
-             AND s.enabled = 1
+             AND (s.enabled = 1 OR s.once = 1)
              AND s.delivery_mode IN (${modePlaceholders})
              ${urgentOnly ? "AND e.priority = 'urgent'" : ""}
-           ORDER BY CASE WHEN e.priority = 'urgent' THEN 0 ELSE 1 END, d.id ASC
+           ORDER BY d.id ASC
            LIMIT ?`
       ).all(sessionId, ...deliveryModes, scanLimit);
-      const rows = (topicPattern ? candidateRows.filter((row) => matchPattern(topicPattern, String(row.topic))) : candidateRows).slice(0, limit);
-      if (rows.length === 0) return [];
+      const filtered = topicPattern ? candidateRows.filter((row) => matchPattern(topicPattern, String(row.topic))) : candidateRows;
+      if (filtered.length === 0) return [];
+      const groups = [];
+      const coalesceIndex = /* @__PURE__ */ new Map();
+      for (const row of filtered) {
+        const deliveryId = Number(row.delivery_id);
+        const isUrgent = row.priority === "urgent";
+        if (Number(row.sub_coalesce ?? 0) === 1) {
+          const key = `${String(row.subscription_id)}\0${String(row.topic)}\0${String(row.source)}`;
+          const existing = coalesceIndex.get(key);
+          if (existing) {
+            existing.latest = row;
+            existing.deliveryIds.push(deliveryId);
+            if (isUrgent) existing.hasUrgent = true;
+            continue;
+          }
+          const created = { latest: row, deliveryIds: [deliveryId], hasUrgent: isUrgent };
+          coalesceIndex.set(key, created);
+          groups.push(created);
+        } else {
+          groups.push({ latest: row, deliveryIds: [deliveryId], hasUrgent: isUrgent });
+        }
+      }
+      groups.sort((a, b) => {
+        if (a.hasUrgent !== b.hasUrgent) return a.hasUrgent ? -1 : 1;
+        return Number(a.latest.delivery_id) - Number(b.latest.delivery_id);
+      });
+      const selected = groups.slice(0, limit);
       const now = Date.now();
       if (!peekOnly) {
         const update = this.db.prepare(
@@ -29749,26 +29815,35 @@ var PulseStore = class {
            SET status = 'delivered', channel = ?, claimed_at = ?
            WHERE id = ? AND status = 'pending'`
         );
-        for (const row of rows) {
-          update.run(channel, now, Number(row.delivery_id));
+        for (const group of selected) {
+          for (const deliveryId of group.deliveryIds) {
+            update.run(channel, now, deliveryId);
+          }
         }
       }
-      return rows.map((row) => ({
-        deliveryId: Number(row.delivery_id),
-        eventId: Number(row.event_id),
-        subscriptionId: String(row.subscription_id),
-        sessionId: String(row.session_id),
-        status: peekOnly ? "pending" : "delivered",
-        channel: peekOnly ? null : channel,
-        claimedAt: peekOnly ? null : now,
-        ackedAt: row.acked_at ? Number(row.acked_at) : null,
-        topic: String(row.topic),
-        source: String(row.source),
-        priority: row.priority === "urgent" ? "urgent" : "normal",
-        scope: row.scope === "session" || row.scope === "root" ? row.scope : "global",
-        payload: safeJsonParse(String(row.payload_json ?? "{}")),
-        createdAt: Number(row.created_at)
-      }));
+      return selected.map((group) => {
+        const row = group.latest;
+        const view = {
+          deliveryId: Number(row.delivery_id),
+          eventId: Number(row.event_id),
+          subscriptionId: String(row.subscription_id),
+          sessionId: String(row.session_id),
+          status: peekOnly ? "pending" : "delivered",
+          channel: peekOnly ? null : channel,
+          claimedAt: peekOnly ? null : now,
+          ackedAt: row.acked_at ? Number(row.acked_at) : null,
+          topic: String(row.topic),
+          source: String(row.source),
+          priority: group.hasUrgent ? "urgent" : "normal",
+          scope: row.scope === "session" || row.scope === "root" ? row.scope : "global",
+          payload: safeJsonParse(String(row.payload_json ?? "{}")),
+          createdAt: Number(row.created_at)
+        };
+        if (group.deliveryIds.length > 1) {
+          view.coalescedCount = group.deliveryIds.length;
+        }
+        return view;
+      });
     });
   }
   listDeliveries(filter) {
@@ -33540,6 +33615,9 @@ async function createPulseServer() {
         sourceFilter: external_exports.string().optional().describe("Optional source glob filter, e.g. 'upstream:github' or 'webhook'."),
         scopeFilter: external_exports.enum(["all", "root_only"]).optional().describe("'all' receives global/root/targeted events; 'root_only' restricts global events to the same root conversation tree."),
         deliveryMode: external_exports.enum(["both", "hook", "wake"]).optional().describe("How events are delivered: 'both' (hook inject + UI wake), 'hook' (hooks/CLI only), or 'wake' (UI sendMessage only)."),
+        minPriority: external_exports.enum(["normal", "urgent"]).optional().describe("Set 'urgent' to drop normal-priority events before queueing."),
+        coalesce: external_exports.boolean().optional().describe("Fold pending bursts with the same (topic, source) into the latest event with [xN] count on delivery."),
+        once: external_exports.boolean().optional().describe("Auto-disable this subscription atomically on the first matching event."),
         maxBatch: external_exports.number().int().min(1).max(50).optional().describe("Max events per injection batch."),
         sessionId: external_exports.string().optional().describe("Optional fallback session ID when hooks are inactive."),
         ...hiddenContextSchema
@@ -33556,10 +33634,20 @@ async function createPulseServer() {
           sourceFilter: args.sourceFilter,
           scopeFilter: args.scopeFilter,
           deliveryMode: args.deliveryMode,
+          minPriority: args.minPriority,
+          coalesce: args.coalesce,
+          once: args.once,
           maxBatch: args.maxBatch
         });
+        const flags = [
+          `mode=${sub.deliveryMode}`,
+          `scope=${sub.scopeFilter}`,
+          sub.minPriority === "urgent" ? "minPriority=urgent" : "",
+          sub.coalesce ? "coalesce=true" : "",
+          sub.once ? "once=true" : ""
+        ].filter(Boolean).join(", ");
         return ok(
-          `Subscribed ${sub.id} for session ${sub.sessionId} (root=${sub.rootSessionId}) to "${sub.topicPattern}" [mode=${sub.deliveryMode}, scope=${sub.scopeFilter}].`,
+          `Subscribed ${sub.id} for session ${sub.sessionId} (root=${sub.rootSessionId}) to "${sub.topicPattern}" [${flags}].`,
           { subscription: sub }
         );
       } catch (err) {
@@ -33619,9 +33707,14 @@ async function createPulseServer() {
           rootSessionId: scope === "root" ? ctx.rootSessionId : void 0,
           includeDisabled: args.includeDisabled ?? false
         });
-        const lines = subs.length ? subs.map(
-          (s) => `- ${s.id}: topic="${s.topicPattern}" mode=${s.deliveryMode} enabled=${s.enabled} session=${s.sessionId}`
-        ) : ["(no subscriptions)"];
+        const lines = subs.length ? subs.map((s) => {
+          const extra = [
+            s.minPriority === "urgent" ? "urgent-only" : "",
+            s.coalesce ? "coalesce" : "",
+            s.once ? "once" : ""
+          ].filter(Boolean).join(",");
+          return `- ${s.id}: topic="${s.topicPattern}" mode=${s.deliveryMode}${extra ? ` [${extra}]` : ""} enabled=${s.enabled} session=${s.sessionId}`;
+        }) : ["(no subscriptions)"];
         return ok(lines.join("\n"), {
           sessionId: ctx.sessionId,
           rootSessionId: ctx.rootSessionId,
@@ -33702,7 +33795,7 @@ async function createPulseServer() {
           peekOnly: !drain
         });
         const text = deliveries.length ? deliveries.map(
-          (d) => `- #${d.eventId} [${d.priority}] ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`
+          (d) => `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`
         ).join("\n") : `No pending events for session ${ctx.sessionId}.`;
         return ok(text, { sessionId: ctx.sessionId, drained: drain, deliveries });
       } catch (err) {
@@ -33752,7 +33845,7 @@ async function createPulseServer() {
           });
           if (matched.length > 0) {
             const text = matched.map(
-              (d) => `- #${d.eventId} [${d.priority}] ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`
+              (d) => `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`
             ).join("\n");
             return ok(`Received ${matched.length} event(s):
 ${text}`, {
@@ -34096,6 +34189,9 @@ ${text}`, {
         sourceFilter: external_exports.string().optional(),
         scopeFilter: external_exports.enum(["all", "root_only"]).optional(),
         deliveryMode: external_exports.enum(["both", "hook", "wake"]).optional(),
+        minPriority: external_exports.enum(["normal", "urgent"]).optional(),
+        coalesce: external_exports.boolean().optional(),
+        once: external_exports.boolean().optional(),
         enabled: external_exports.boolean().optional()
       },
       _meta: APP_ONLY_META
@@ -34112,7 +34208,10 @@ ${text}`, {
             topicPattern: pattern,
             sourceFilter: args.sourceFilter,
             scopeFilter: args.scopeFilter,
-            deliveryMode: args.deliveryMode
+            deliveryMode: args.deliveryMode,
+            minPriority: args.minPriority,
+            coalesce: args.coalesce,
+            once: args.once
           });
           return ok(`created ${sub.id}`, { subscription: sub });
         }

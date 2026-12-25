@@ -101,8 +101,9 @@ function formatDeliveriesBlock(deliveries: DeliveryView[]): string {
     const compactPayload =
       payloadText.length > 1500 ? `${payloadText.slice(0, 1500)}…(truncated)` : payloadText;
     const tag = item.priority === "urgent" ? "[URGENT] " : "";
+    const countTag = item.coalescedCount && item.coalescedCount > 1 ? `[x${item.coalescedCount}] ` : "";
     lines.push(
-      `- #${item.eventId} ${tag}${item.topic} (source=${item.source}, scope=${item.scope}): ${compactPayload}`,
+      `- #${item.eventId} ${tag}${countTag}${item.topic} (source=${item.source}, scope=${item.scope}): ${compactPayload}`,
     );
   }
   return lines.join("\n");
@@ -189,6 +190,7 @@ export function processHookPayload(
     const activeSubs = store.listSubscriptions({ includeDisabled: false });
     const anyoneInterested = activeSubs.some(
       (sub) =>
+        (sub.minPriority !== "urgent" || failed) &&
         matchPattern(sub.topicPattern, topic) &&
         (!sub.sourceFilter || matchPattern(sub.sourceFilter, source)),
     );

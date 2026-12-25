@@ -193,3 +193,92 @@ test("configDiscovery reads global + workspace mcp_config.json, skips self, and 
     else process.env.MCP_PULSE_GLOBAL_MCP_CONFIG = prevGlobal;
   }
 });
+
+test("store supports minPriority, coalesce burst folding, once auto-disable, and legacy DB migration", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const legacyDir = path.join(tempRoot, "legacy-migrate");
+  mkdirSync(legacyDir, { recursive: true });
+  const legacyDb = new DatabaseSync(path.join(legacyDir, "pulse.db"));
+  legacyDb.exec(`
+    CREATE TABLE subscriptions (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      root_session_id TEXT NOT NULL,
+      topic_pattern TEXT NOT NULL,
+      source_filter TEXT,
+      scope_filter TEXT NOT NULL DEFAULT 'all',
+      delivery_mode TEXT NOT NULL DEFAULT 'both',
+      max_batch INTEGER NOT NULL DEFAULT 8,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  legacyDb.close();
+
+  const store = new PulseStore(legacyDir);
+  try {
+    // 1. minPriority = "urgent" ignores normal events.
+    store.subscribe({
+      sessionId: "sess_u",
+      rootSessionId: "sess_u",
+      topicPattern: "job.*",
+      minPriority: "urgent",
+    });
+    store.publishEvent({ topic: "job.heartbeat", priority: "normal", scope: "global", payload: { n: 1 } });
+    store.publishEvent({ topic: "job.failed", priority: "urgent", scope: "global", payload: { code: 2 } });
+    const urgentOnly = store.claimPendingDeliveries({
+      sessionId: "sess_u",
+      deliveryModes: ["hook", "wake", "both"],
+      channel: "hook_pre_invocation",
+    });
+    assert.equal(urgentOnly.length, 1);
+    assert.equal(urgentOnly[0]!.topic, "job.failed");
+
+    // 2. coalesce = true folds 3 bursts into 1 latest delivery with coalescedCount=3.
+    store.subscribe({
+      sessionId: "sess_c",
+      rootSessionId: "sess_c",
+      topicPattern: "res.updated",
+      coalesce: true,
+    });
+    store.publishEvent({ topic: "res.updated", source: "up:1", scope: "global", payload: { v: 1 } });
+    store.publishEvent({ topic: "res.updated", source: "up:1", scope: "global", payload: { v: 2 } });
+    store.publishEvent({ topic: "res.updated", source: "up:1", scope: "global", payload: { v: 3 } });
+    const folded = store.claimPendingDeliveries({
+      sessionId: "sess_c",
+      deliveryModes: ["hook", "wake", "both"],
+      channel: "hook_pre_invocation",
+    });
+    assert.equal(folded.length, 1);
+    assert.equal(folded[0]!.coalescedCount, 3);
+    assert.deepEqual(folded[0]!.payload, { v: 3 });
+    // Nothing remains pending after the folded claim.
+    const afterFold = store.claimPendingDeliveries({
+      sessionId: "sess_c",
+      deliveryModes: ["hook", "wake", "both"],
+      channel: "hook_pre_invocation",
+    });
+    assert.equal(afterFold.length, 0);
+
+    // 3. once = true captures strictly 1 event, disables itself, yet still delivers the captured event.
+    const onceSub = store.subscribe({
+      sessionId: "sess_o",
+      rootSessionId: "sess_o",
+      topicPattern: "build.done",
+      once: true,
+    });
+    store.publishEvent({ topic: "build.done", scope: "global", payload: { run: 1 } });
+    assert.equal(store.getSubscription(onceSub.id)!.enabled, false);
+    store.publishEvent({ topic: "build.done", scope: "global", payload: { run: 2 } });
+    const onceClaim = store.claimPendingDeliveries({
+      sessionId: "sess_o",
+      deliveryModes: ["hook", "wake", "both"],
+      channel: "hook_pre_invocation",
+    });
+    assert.equal(onceClaim.length, 1);
+    assert.deepEqual(onceClaim[0]!.payload, { run: 1 });
+  } finally {
+    store.close();
+  }
+});

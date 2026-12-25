@@ -5,7 +5,7 @@ Event-driven MCP bus, per-session message injection, and upstream MCP protocol b
 ## Features
 
 1. **Per-Session Event Bus (App / IDE + CLI)**
-   - **Auto-bound session isolation**: Native `PreToolUse` hook automatically injects `conversationId` and `rootConversationId` into `mcp-pulse` calls so parent conversations and subagents stay strictly isolated without manual session ID passing.
+   - **Auto-bound session isolation & fine-grained filters**: Native `PreToolUse` hook automatically injects `conversationId` and `rootConversationId` into `mcp-pulse` calls so parent conversations and subagents stay strictly isolated. Subscriptions support `minPriority` (`normal`/`urgent`), `coalesce` (fold burst duplicates with `[xN]`), and `once` (atomic auto-disable on first match).
    - **Channel A — Lifecycle Hooks (`PreInvocation` / `PostInvocation` / `Stop`)**: Atomically claims pending matched events in SQLite WAL (`~/.mcp-pulse/pulse.db`) and injects `systemMessage` via `injectSteps` (with `force_continue` / `Stop` continuation for `urgent` events). Works identically across **Antigravity App**, **IDE**, and **CLI (`agy`)**.
    - **Channel B — Interactive Side Pane (`open_mcp_pulse`, MCP Apps `ui://`)**: Opens an `aux_pane` / `global` UI with 0-token polling (`visibility: ["app"]`) and per-session **Auto-Wake** (`app.sendMessage()`), claiming deliveries atomically to avoid duplicate hook injection.
    - **CLI Blocking Wait (`pulse_wait_event`)**: Lets terminal `agy` agents and subagents wait cleanly for matching incoming events without busy-wait sleep loops.

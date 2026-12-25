@@ -156,7 +156,7 @@ async function maybeAutoWake(): Promise<void> {
 
     const summaryLines = claimed.map(
       (d) =>
-        `- #${d.eventId} [${d.priority}] ${d.topic} (${d.source}): ${JSON.stringify(d.payload).slice(0, 600)}`,
+        `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload).slice(0, 600)}`,
     );
     const text = `[MCP Pulse Auto-Wake] ${claimed.length} new event(s) for session ${selectedSessionId}:\n${summaryLines.join("\n")}`;
 
@@ -281,6 +281,18 @@ function renderSubscriptionsTab(s: PulseUiState): string {
           <option value="all">all events</option>
           <option value="root_only">root_only</option>
         </select>
+        <select id="sub-prio" class="mp-select">
+          <option value="normal">priority: all</option>
+          <option value="urgent">priority: urgent</option>
+        </select>
+        <label class="mp-row mp-muted">
+          <input id="sub-coalesce" type="checkbox" />
+          coalesce
+        </label>
+        <label class="mp-row mp-muted">
+          <input id="sub-once" type="checkbox" />
+          once
+        </label>
         <button id="btn-add-sub" class="mp-btn primary">Subscribe</button>
       </div>
     </div>
@@ -298,6 +310,9 @@ function renderSubscriptionsTab(s: PulseUiState): string {
             <span class="mp-pill ${sub.enabled ? "ok" : ""}">${sub.enabled ? "enabled" : "paused"}</span>
             <span class="mp-pill">${esc(sub.deliveryMode)}</span>
             <span class="mp-pill">${esc(sub.scopeFilter)}</span>
+            ${sub.minPriority === "urgent" ? `<span class="mp-pill err">urgent-only</span>` : ""}
+            ${sub.coalesce ? `<span class="mp-pill info">coalesce</span>` : ""}
+            ${sub.once ? `<span class="mp-pill warn">once</span>` : ""}
           </div>
           <div class="mp-row">
             <button class="mp-btn" data-toggle-sub="${esc(sub.id)}" data-next-enabled="${sub.enabled ? "0" : "1"}">${sub.enabled ? "Pause" : "Enable"}</button>
@@ -650,6 +665,9 @@ function bindEvents(): void {
     const sourceFilter = (document.getElementById("sub-source") as HTMLInputElement).value.trim();
     const deliveryMode = (document.getElementById("sub-mode") as HTMLSelectElement).value;
     const scopeFilter = (document.getElementById("sub-scope") as HTMLSelectElement).value;
+    const minPriority = (document.getElementById("sub-prio") as HTMLSelectElement).value;
+    const coalesce = (document.getElementById("sub-coalesce") as HTMLInputElement).checked;
+    const once = (document.getElementById("sub-once") as HTMLInputElement).checked;
     try {
       await callAppTool("app_manage_subscription", {
         action: "create",
@@ -658,6 +676,9 @@ function bindEvents(): void {
         sourceFilter: sourceFilter || undefined,
         deliveryMode,
         scopeFilter,
+        minPriority,
+        coalesce,
+        once,
       });
       setStatus(`Subscribed to "${topicPattern}".`);
       await refreshState(false);

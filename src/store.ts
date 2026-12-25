@@ -36,6 +36,9 @@ export interface SubscribeInput {
   sourceFilter?: string | null;
   scopeFilter?: "all" | "root_only";
   deliveryMode?: DeliveryMode;
+  minPriority?: EventPriority;
+  coalesce?: boolean;
+  once?: boolean;
   maxBatch?: number;
 }
 
@@ -110,6 +113,9 @@ export class PulseStore {
         source_filter TEXT,
         scope_filter TEXT NOT NULL DEFAULT 'all',
         delivery_mode TEXT NOT NULL DEFAULT 'both',
+        min_priority TEXT NOT NULL DEFAULT 'normal',
+        coalesce INTEGER NOT NULL DEFAULT 0,
+        once INTEGER NOT NULL DEFAULT 0,
         max_batch INTEGER NOT NULL DEFAULT 8,
         enabled INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
@@ -171,6 +177,30 @@ export class PulseStore {
         UNIQUE(upstream, uri)
       );
     `);
+
+    // Idempotent column upgrades for existing pulse.db files.
+    const subCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(subscriptions)`).all() as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name),
+    );
+    if (!subCols.has("min_priority")) {
+      this.db.exec(
+        `ALTER TABLE subscriptions ADD COLUMN min_priority TEXT NOT NULL DEFAULT 'normal';`,
+      );
+    }
+    if (!subCols.has("coalesce")) {
+      this.db.exec(
+        `ALTER TABLE subscriptions ADD COLUMN coalesce INTEGER NOT NULL DEFAULT 0;`,
+      );
+    }
+    if (!subCols.has("once")) {
+      this.db.exec(
+        `ALTER TABLE subscriptions ADD COLUMN once INTEGER NOT NULL DEFAULT 0;`,
+      );
+    }
   }
 
   close(): void {
@@ -280,6 +310,9 @@ export class PulseStore {
     const sourceFilter = input.sourceFilter?.trim() || null;
     const scopeFilter = input.scopeFilter ?? "all";
     const deliveryMode = input.deliveryMode ?? "both";
+    const minPriority: EventPriority = input.minPriority === "urgent" ? "urgent" : "normal";
+    const coalesce = input.coalesce ? 1 : 0;
+    const once = input.once ? 1 : 0;
     const maxBatch = Math.max(1, Math.min(50, input.maxBatch ?? 8));
 
     this.upsertSession({ sessionId: input.sessionId, rootSessionId });
@@ -301,17 +334,19 @@ export class PulseStore {
       this.db
         .prepare(
           `UPDATE subscriptions
-           SET root_session_id = ?, delivery_mode = ?, max_batch = ?, enabled = 1, updated_at = ?
+           SET root_session_id = ?, delivery_mode = ?, min_priority = ?,
+               coalesce = ?, once = ?, max_batch = ?, enabled = 1, updated_at = ?
            WHERE id = ?`,
         )
-        .run(rootSessionId, deliveryMode, maxBatch, now, id);
+        .run(rootSessionId, deliveryMode, minPriority, coalesce, once, maxBatch, now, id);
     } else {
       this.db
         .prepare(
           `INSERT INTO subscriptions (
              id, session_id, root_session_id, topic_pattern, source_filter,
-             scope_filter, delivery_mode, max_batch, enabled, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+             scope_filter, delivery_mode, min_priority, coalesce, once, max_batch,
+             enabled, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         )
         .run(
           id,
@@ -321,6 +356,9 @@ export class PulseStore {
           sourceFilter,
           scopeFilter,
           deliveryMode,
+          minPriority,
+          coalesce,
+          once,
           maxBatch,
           now,
           now,
@@ -394,6 +432,9 @@ export class PulseStore {
       scopeFilter: row.scope_filter === "root_only" ? "root_only" : "all",
       deliveryMode:
         row.delivery_mode === "hook" || row.delivery_mode === "wake" ? row.delivery_mode : "both",
+      minPriority: row.min_priority === "urgent" ? "urgent" : "normal",
+      coalesce: Number(row.coalesce ?? 0) === 1,
+      once: Number(row.once ?? 0) === 1,
       maxBatch: Number(row.max_batch ?? 8),
       enabled: Number(row.enabled) === 1,
       createdAt: Number(row.created_at),
@@ -403,6 +444,7 @@ export class PulseStore {
 
   private subscriptionMatchesEvent(sub: SubscriptionRecord, event: EventRecord): boolean {
     if (!sub.enabled) return false;
+    if (sub.minPriority === "urgent" && event.priority !== "urgent") return false;
     if (!matchPattern(sub.topicPattern, event.topic)) return false;
     if (sub.sourceFilter && !matchPattern(sub.sourceFilter, event.source)) return false;
 
@@ -483,11 +525,19 @@ export class PulseStore {
          VALUES (?, ?, ?, 'pending')`,
       );
 
+      const disableOnceSub = this.db.prepare(
+        `UPDATE subscriptions SET enabled = 0, updated_at = ? WHERE id = ?`,
+      );
+
       for (const sub of activeSubs) {
         if (!this.subscriptionMatchesEvent(sub, event)) continue;
         insertDelivery.run(eventId, sub.id, sub.sessionId);
         matchedSubscriptionIds.push(sub.id);
         matchedSessions.add(sub.sessionId);
+        if (sub.once) {
+          // Disable atomically on first match so no second delivery can ever queue.
+          disableOnceSub.run(now, sub.id);
+        }
       }
 
       // Bounded history cleanup so SQLite stays compact over long runs.
@@ -564,34 +614,69 @@ export class PulseStore {
     const modePlaceholders = deliveryModes.map(() => "?").join(", ");
 
     return this.runInTx(() => {
-      const scanLimit = topicPattern ? Math.max(limit * 5, 50) : limit;
+      const scanLimit = Math.max(limit * 20, 200);
       const candidateRows = this.db
         .prepare(
           `SELECT
              d.id AS delivery_id, d.event_id, d.subscription_id, d.session_id,
              d.status, d.channel, d.claimed_at, d.acked_at,
+             s.coalesce AS sub_coalesce,
              e.topic, e.source, e.priority, e.scope, e.payload_json, e.created_at
            FROM deliveries d
            JOIN events e ON e.id = d.event_id
            JOIN subscriptions s ON s.id = d.subscription_id
            WHERE d.session_id = ?
              AND d.status = 'pending'
-             AND s.enabled = 1
+             AND (s.enabled = 1 OR s.once = 1)
              AND s.delivery_mode IN (${modePlaceholders})
              ${urgentOnly ? "AND e.priority = 'urgent'" : ""}
-           ORDER BY CASE WHEN e.priority = 'urgent' THEN 0 ELSE 1 END, d.id ASC
+           ORDER BY d.id ASC
            LIMIT ?`,
         )
         .all(sessionId, ...deliveryModes, scanLimit) as Array<Record<string, unknown>>;
 
-      const rows = (
-        topicPattern
-          ? candidateRows.filter((row) => matchPattern(topicPattern, String(row.topic)))
-          : candidateRows
-      ).slice(0, limit);
+      const filtered = topicPattern
+        ? candidateRows.filter((row) => matchPattern(topicPattern, String(row.topic)))
+        : candidateRows;
 
-      if (rows.length === 0) return [];
+      if (filtered.length === 0) return [];
 
+      // Collapse bursts sharing (subscription_id, topic, source) when coalesce=1,
+      // keeping the newest payload while draining every folded row so nothing replays.
+      interface GroupedEntry {
+        latest: Record<string, unknown>;
+        deliveryIds: number[];
+        hasUrgent: boolean;
+      }
+      const groups: GroupedEntry[] = [];
+      const coalesceIndex = new Map<string, GroupedEntry>();
+
+      for (const row of filtered) {
+        const deliveryId = Number(row.delivery_id);
+        const isUrgent = row.priority === "urgent";
+        if (Number(row.sub_coalesce ?? 0) === 1) {
+          const key = `${String(row.subscription_id)}\0${String(row.topic)}\0${String(row.source)}`;
+          const existing = coalesceIndex.get(key);
+          if (existing) {
+            existing.latest = row;
+            existing.deliveryIds.push(deliveryId);
+            if (isUrgent) existing.hasUrgent = true;
+            continue;
+          }
+          const created: GroupedEntry = { latest: row, deliveryIds: [deliveryId], hasUrgent: isUrgent };
+          coalesceIndex.set(key, created);
+          groups.push(created);
+        } else {
+          groups.push({ latest: row, deliveryIds: [deliveryId], hasUrgent: isUrgent });
+        }
+      }
+
+      groups.sort((a, b) => {
+        if (a.hasUrgent !== b.hasUrgent) return a.hasUrgent ? -1 : 1;
+        return Number(a.latest.delivery_id) - Number(b.latest.delivery_id);
+      });
+
+      const selected = groups.slice(0, limit);
       const now = Date.now();
       if (!peekOnly) {
         const update = this.db.prepare(
@@ -599,27 +684,36 @@ export class PulseStore {
            SET status = 'delivered', channel = ?, claimed_at = ?
            WHERE id = ? AND status = 'pending'`,
         );
-        for (const row of rows) {
-          update.run(channel, now, Number(row.delivery_id));
+        for (const group of selected) {
+          for (const deliveryId of group.deliveryIds) {
+            update.run(channel, now, deliveryId);
+          }
         }
       }
 
-      return rows.map((row) => ({
-        deliveryId: Number(row.delivery_id),
-        eventId: Number(row.event_id),
-        subscriptionId: String(row.subscription_id),
-        sessionId: String(row.session_id),
-        status: (peekOnly ? "pending" : "delivered") as DeliveryStatus,
-        channel: peekOnly ? null : channel,
-        claimedAt: peekOnly ? null : now,
-        ackedAt: row.acked_at ? Number(row.acked_at) : null,
-        topic: String(row.topic),
-        source: String(row.source),
-        priority: row.priority === "urgent" ? "urgent" : "normal",
-        scope: row.scope === "session" || row.scope === "root" ? row.scope : "global",
-        payload: safeJsonParse(String(row.payload_json ?? "{}")),
-        createdAt: Number(row.created_at),
-      }));
+      return selected.map((group) => {
+        const row = group.latest;
+        const view: DeliveryView = {
+          deliveryId: Number(row.delivery_id),
+          eventId: Number(row.event_id),
+          subscriptionId: String(row.subscription_id),
+          sessionId: String(row.session_id),
+          status: (peekOnly ? "pending" : "delivered") as DeliveryStatus,
+          channel: peekOnly ? null : channel,
+          claimedAt: peekOnly ? null : now,
+          ackedAt: row.acked_at ? Number(row.acked_at) : null,
+          topic: String(row.topic),
+          source: String(row.source),
+          priority: group.hasUrgent ? "urgent" : "normal",
+          scope: row.scope === "session" || row.scope === "root" ? row.scope : "global",
+          payload: safeJsonParse(String(row.payload_json ?? "{}")),
+          createdAt: Number(row.created_at),
+        };
+        if (group.deliveryIds.length > 1) {
+          view.coalescedCount = group.deliveryIds.length;
+        }
+        return view;
+      });
     });
   }
 

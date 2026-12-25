@@ -34,7 +34,7 @@ legacy SSE) over the same `mcp_config.json` paths that Antigravity uses.
 
 ## Core Tools
 
-- `pulse_subscribe` / `pulse_unsubscribe` / `pulse_list_subscriptions`
+- `pulse_subscribe` (supports `minPriority: "urgent"`, `coalesce: true`, `once: true`) / `pulse_unsubscribe` / `pulse_list_subscriptions`
 - `pulse_publish` / `pulse_poll_events` / `pulse_wait_event`
 - `pulse_upstreams` / `pulse_upstream_connect` / `pulse_upstream_disconnect`
 - `pulse_prompts_list` / `pulse_prompt_get`

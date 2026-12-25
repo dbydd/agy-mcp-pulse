@@ -28,6 +28,9 @@ export interface SubscriptionRecord {
   sourceFilter: string | null;
   scopeFilter: "all" | "root_only";
   deliveryMode: DeliveryMode;
+  minPriority: EventPriority;
+  coalesce: boolean;
+  once: boolean;
   maxBatch: number;
   enabled: boolean;
   createdAt: number;
@@ -63,6 +66,7 @@ export interface DeliveryView {
   scope: EventScope;
   payload: Record<string, unknown>;
   createdAt: number;
+  coalescedCount?: number;
 }
 
 export interface DiscoveredUpstreamRaw {
