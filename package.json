@@ -1,0 +1,29 @@
+{
+  "name": "agy-mcp-pulse",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Event-driven MCP bus, per-session hook/UI message injection, and upstream MCP protocol bridge for Google Antigravity (App, IDE, and CLI).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dbydd/agy-mcp-pulse.git"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "validate": "agy plugin validate --strict .",
+    "install:local": "npm run build && agy plugin install ."
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.24.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

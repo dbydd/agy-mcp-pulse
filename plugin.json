@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mcp-pulse",
+  "displayName": "MCP Pulse",
+  "version": "0.1.0",
+  "description": "Event-driven MCP bus and protocol bridge for Antigravity (App, IDE, and CLI): per-session subscriptions, Hook/UI message injection, Antigravity MCP config discovery, legacy SSE, Prompts & Resources.",
+  "author": "dbydd",
+  "license": "MIT",
+  "homepage": "https://github.com/dbydd/agy-mcp-pulse",
+  "repository": "https://github.com/dbydd/agy-mcp-pulse",
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "event-bus",
+    "hooks",
+    "mcp-apps",
+    "sse",
+    "prompts",
+    "resources"
+  ],
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 MCP Pulse 面板，查看当前已配置的 MCP 服务与实时事件流",
+    "为当前会话订阅上游 MCP 的资源变更与工具完成事件",
+    "列出上游 MCP 暴露的 Prompts 和 Resources 并预览内容"
+  ]
+}

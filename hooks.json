@@ -1,0 +1,57 @@
+{
+  "mcp-pulse-session-bind": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "mcp-pulse-tool-capture": {
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "mcp-pulse-pre-inject": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/hook.mjs",
+        "timeout": 5
+      }
+    ]
+  },
+  "mcp-pulse-post-inject": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/hook.mjs",
+        "timeout": 5
+      }
+    ]
+  },
+  "mcp-pulse-stop-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./dist/hook.mjs",
+            "timeout": 5
+      }
+    ]
+  }
+}
