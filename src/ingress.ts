@@ -6,6 +6,7 @@ import path from "node:path";
 import { resolveRuntimePath } from "./paths.ts";
 import type { PulseStore } from "./store.ts";
 import type { EventPriority, EventScope, RuntimeInfo } from "./types.ts";
+import type { UpstreamManager } from "./upstreamManager.ts";
 
 const MAX_BODY_BYTES = 256 * 1024;
 
@@ -44,13 +45,15 @@ function authorized(req: IncomingMessage, token: string | null): boolean {
 
 export class LocalEventIngress {
   private readonly store: PulseStore;
+  private readonly upstreams: UpstreamManager | null;
   private readonly runtimePath: string;
   private readonly authToken: string | null;
   private server: http.Server | null = null;
   private url: string | null = null;
 
-  constructor(store: PulseStore) {
+  constructor(store: PulseStore, upstreams?: UpstreamManager) {
     this.store = store;
+    this.upstreams = upstreams ?? null;
     this.runtimePath = resolveRuntimePath(store.dataDir);
     this.authToken = process.env.MCP_PULSE_HTTP_TOKEN?.trim() || null;
   }
@@ -179,6 +182,34 @@ export class LocalEventIngress {
         });
       } catch (err) {
         writeJson(res, 400, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (req.method === "POST" && reqUrl === "/resource/read") {
+      if (!authorized(req, this.authToken)) {
+        writeJson(res, 401, { error: "Unauthorized" });
+        return;
+      }
+      if (!this.upstreams) {
+        writeJson(res, 503, { error: "Upstream manager unavailable" });
+        return;
+      }
+      try {
+        const raw = await readBody(req);
+        const parsed = (raw.trim() ? JSON.parse(raw) : {}) as Record<string, unknown>;
+        const upstream = typeof parsed.upstream === "string" ? parsed.upstream.trim() : "";
+        const uri = typeof parsed.uri === "string" ? parsed.uri.trim() : "";
+        if (!upstream || !uri) {
+          writeJson(res, 400, { error: "Missing required string fields: upstream, uri" });
+          return;
+        }
+        const readRes = await this.upstreams.readResource(upstream, uri);
+        writeJson(res, 200, { ok: true, contents: readRes.contents ?? [] });
+      } catch (err) {
+        writeJson(res, 502, {
           error: err instanceof Error ? err.message : String(err),
         });
       }

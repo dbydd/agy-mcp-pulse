@@ -29149,6 +29149,76 @@ function removePulseSource(name, dataDir = resolveDataDir()) {
   }
 }
 
+// src/format.ts
+var MAX_BODY_CHARS = 2500;
+function mcpMethodForTopic(topic) {
+  if (/^upstream\.[^.]+\.resource\.updated$/.test(topic)) return "notifications/resources/updated";
+  if (/^upstream\.[^.]+\.resource\.changed$/.test(topic)) return "notifications/resources/updated (poll)";
+  if (/^upstream\.[^.]+\.resources\.changed$/.test(topic)) return "notifications/resources/list_changed";
+  if (/^upstream\.[^.]+\.tools\.changed$/.test(topic)) return "notifications/tools/list_changed";
+  if (/^upstream\.[^.]+\.prompts\.changed$/.test(topic)) return "notifications/prompts/list_changed";
+  const logMatch = /^upstream\.[^.]+\.log\.(.+)$/.exec(topic);
+  if (logMatch) return `notifications/message (${logMatch[1]})`;
+  if (/^upstream\.[^.]+\.progress$/.test(topic)) return "notifications/progress";
+  if (/^upstream\.[^.]+\.elicitation\.requested$/.test(topic)) return "elicitation/create";
+  if (topic === "mcp.tool.completed" || topic === "mcp.tool.failed") return "tools/call";
+  return topic;
+}
+function clipBody(text) {
+  return text.length > MAX_BODY_CHARS ? `${text.slice(0, MAX_BODY_CHARS)}
+\u2026(truncated)` : text;
+}
+function formatEmbeddedBody(d, fetched) {
+  if (fetched) {
+    return {
+      body: clipBody(fetched.text),
+      mimeType: fetched.mimeType,
+      bytes: fetched.bytes
+    };
+  }
+  if (d.payload.value !== void 0) {
+    const rendered = typeof d.payload.value === "string" ? d.payload.value : JSON.stringify(d.payload.value, null, 2);
+    return {
+      body: clipBody(rendered),
+      mimeType: typeof d.payload.mimeType === "string" ? d.payload.mimeType : void 0,
+      bytes: typeof d.payload.bytes === "number" ? d.payload.bytes : void 0
+    };
+  }
+  if (typeof d.payload.preview === "string") {
+    return {
+      body: clipBody(d.payload.preview),
+      mimeType: typeof d.payload.mimeType === "string" ? d.payload.mimeType : void 0,
+      bytes: typeof d.payload.bytes === "number" ? d.payload.bytes : void 0
+    };
+  }
+  return { body: clipBody(JSON.stringify(d.payload, null, 2)) };
+}
+function formatDeliveryMessage(d, fetched) {
+  const method = mcpMethodForTopic(d.topic);
+  const { body, mimeType, bytes } = formatEmbeddedBody(d, fetched);
+  const metaParts = [
+    `event: #${d.eventId}`,
+    `priority: ${d.priority}`,
+    d.coalescedCount && d.coalescedCount > 1 ? `coalesced: x${d.coalescedCount}` : "",
+    typeof d.payload.upstream === "string" ? `upstream: ${d.payload.upstream}` : "",
+    `source: ${d.source}`,
+    `scope: ${d.scope}`
+  ].filter(Boolean);
+  const resourceParts = [
+    typeof d.payload.uri === "string" ? `resource: ${d.payload.uri}` : "",
+    mimeType ? `mime: ${mimeType}` : "",
+    bytes !== void 0 ? `bytes: ${bytes}` : ""
+  ].filter(Boolean);
+  const headerLines = [
+    `[MCP Pulse \xB7 ${method}]`,
+    metaParts.join(" | "),
+    ...resourceParts.length > 0 ? [resourceParts.join(" | ")] : []
+  ];
+  return `${headerLines.join("\n")}
+---
+${body}`;
+}
+
 // src/ingress.ts
 import { timingSafeEqual } from "node:crypto";
 import { mkdirSync as mkdirSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
@@ -29187,12 +29257,14 @@ function authorized(req, token) {
 }
 var LocalEventIngress = class {
   store;
+  upstreams;
   runtimePath;
   authToken;
   server = null;
   url = null;
-  constructor(store) {
+  constructor(store, upstreams) {
     this.store = store;
+    this.upstreams = upstreams ?? null;
     this.runtimePath = resolveRuntimePath(store.dataDir);
     this.authToken = process.env.MCP_PULSE_HTTP_TOKEN?.trim() || null;
   }
@@ -29299,6 +29371,33 @@ var LocalEventIngress = class {
         });
       } catch (err) {
         writeJson(res, 400, {
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+      return;
+    }
+    if (req.method === "POST" && reqUrl === "/resource/read") {
+      if (!authorized(req, this.authToken)) {
+        writeJson(res, 401, { error: "Unauthorized" });
+        return;
+      }
+      if (!this.upstreams) {
+        writeJson(res, 503, { error: "Upstream manager unavailable" });
+        return;
+      }
+      try {
+        const raw = await readBody(req);
+        const parsed = raw.trim() ? JSON.parse(raw) : {};
+        const upstream = typeof parsed.upstream === "string" ? parsed.upstream.trim() : "";
+        const uri = typeof parsed.uri === "string" ? parsed.uri.trim() : "";
+        if (!upstream || !uri) {
+          writeJson(res, 400, { error: "Missing required string fields: upstream, uri" });
+          return;
+        }
+        const readRes = await this.upstreams.readResource(upstream, uri);
+        writeJson(res, 200, { ok: true, contents: readRes.contents ?? [] });
+      } catch (err) {
+        writeJson(res, 502, {
           error: err instanceof Error ? err.message : String(err)
         });
       }
@@ -33127,8 +33226,7 @@ var UpstreamManager = class {
           source: `upstream:${name}`,
           priority: "normal",
           scope: "global",
-          payload: { upstream: name, uri },
-          dedupeKey: `res-upd:${name}:${uri}`
+          payload: { upstream: name, uri }
         });
         return;
       }
@@ -33574,7 +33672,7 @@ async function createPulseServer() {
   const initialWorkspace = resolveWorkspaceRoot();
   const store = new PulseStore();
   const upstreams = new UpstreamManager(store, initialWorkspace);
-  const ingress = new LocalEventIngress(store);
+  const ingress = new LocalEventIngress(store, upstreams);
   await ingress.start().catch((err) => {
     logErr(`HTTP ingress disabled: ${errMsg(err)}`);
   });
@@ -33903,9 +34001,7 @@ async function createPulseServer() {
           limit: args.limit ?? 15,
           peekOnly: !drain
         });
-        const text = deliveries.length ? deliveries.map(
-          (d) => `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`
-        ).join("\n") : `No pending events for session ${ctx.sessionId}.`;
+        const text = deliveries.length ? deliveries.map((d) => formatDeliveryMessage(d)).join("\n\n") : `No pending events for session ${ctx.sessionId}.`;
         return ok(text, { sessionId: ctx.sessionId, drained: drain, deliveries });
       } catch (err) {
         return fail(`pulse_poll_events failed: ${errMsg(err)}`);
@@ -33953,9 +34049,7 @@ async function createPulseServer() {
             topicPattern: pattern || void 0
           });
           if (matched.length > 0) {
-            const text = matched.map(
-              (d) => `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`
-            ).join("\n");
+            const text = matched.map((d) => formatDeliveryMessage(d)).join("\n\n");
             return ok(`Received ${matched.length} event(s):
 ${text}`, {
               timedOut: false,

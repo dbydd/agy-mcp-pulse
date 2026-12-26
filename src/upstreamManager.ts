@@ -243,7 +243,6 @@ export class UpstreamManager {
           priority: "normal",
           scope: "global",
           payload: { upstream: name, uri },
-          dedupeKey: `res-upd:${name}:${uri}`,
         });
         return;
       }

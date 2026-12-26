@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod/v4";
 import { removePulseSource, upsertPulseSource } from "./configDiscovery.ts";
+import { formatDeliveryMessage } from "./format.ts";
 import { matchPattern } from "./glob.ts";
 import { LocalEventIngress } from "./ingress.ts";
 import { resolveWorkspaceRoot } from "./paths.ts";
@@ -57,7 +58,7 @@ export async function createPulseServer() {
   const initialWorkspace = resolveWorkspaceRoot();
   const store = new PulseStore();
   const upstreams = new UpstreamManager(store, initialWorkspace);
-  const ingress = new LocalEventIngress(store);
+  const ingress = new LocalEventIngress(store, upstreams);
 
   await ingress.start().catch((err) => {
     logErr(`HTTP ingress disabled: ${errMsg(err)}`);
@@ -467,12 +468,7 @@ export async function createPulseServer() {
           peekOnly: !drain,
         });
         const text = deliveries.length
-          ? deliveries
-              .map(
-                (d) =>
-                  `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`,
-              )
-              .join("\n")
+          ? deliveries.map((d) => formatDeliveryMessage(d)).join("\n\n")
           : `No pending events for session ${ctx.sessionId}.`;
         return ok(text, { sessionId: ctx.sessionId, drained: drain, deliveries });
       } catch (err) {
@@ -525,12 +521,7 @@ export async function createPulseServer() {
             topicPattern: pattern || undefined,
           });
           if (matched.length > 0) {
-            const text = matched
-              .map(
-                (d) =>
-                  `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload)}`,
-              )
-              .join("\n");
+            const text = matched.map((d) => formatDeliveryMessage(d)).join("\n\n");
             return ok(`Received ${matched.length} event(s):\n${text}`, {
               timedOut: false,
               sessionId: ctx.sessionId,

@@ -2,6 +2,114 @@
 import { createRequire as __mcpPulseCreateRequire } from "node:module";
 const require = __mcpPulseCreateRequire(import.meta.url);
 
+// src/hook.ts
+import { existsSync, readFileSync } from "node:fs";
+
+// src/format.ts
+var MAX_BODY_CHARS = 2500;
+function mcpMethodForTopic(topic) {
+  if (/^upstream\.[^.]+\.resource\.updated$/.test(topic)) return "notifications/resources/updated";
+  if (/^upstream\.[^.]+\.resource\.changed$/.test(topic)) return "notifications/resources/updated (poll)";
+  if (/^upstream\.[^.]+\.resources\.changed$/.test(topic)) return "notifications/resources/list_changed";
+  if (/^upstream\.[^.]+\.tools\.changed$/.test(topic)) return "notifications/tools/list_changed";
+  if (/^upstream\.[^.]+\.prompts\.changed$/.test(topic)) return "notifications/prompts/list_changed";
+  const logMatch = /^upstream\.[^.]+\.log\.(.+)$/.exec(topic);
+  if (logMatch) return `notifications/message (${logMatch[1]})`;
+  if (/^upstream\.[^.]+\.progress$/.test(topic)) return "notifications/progress";
+  if (/^upstream\.[^.]+\.elicitation\.requested$/.test(topic)) return "elicitation/create";
+  if (topic === "mcp.tool.completed" || topic === "mcp.tool.failed") return "tools/call";
+  return topic;
+}
+function isBareResourceUpdate(d) {
+  return (d.topic.endsWith(".resource.updated") || d.topic.endsWith(".resource.changed")) && typeof d.payload.upstream === "string" && typeof d.payload.uri === "string" && d.payload.value === void 0 && d.payload.preview === void 0;
+}
+function inspectResourceContents(contents) {
+  let bytes = 0;
+  let mimeType;
+  const parts = [];
+  for (const c of contents ?? []) {
+    mimeType ??= c.mimeType;
+    if (typeof c.text === "string") {
+      bytes += new TextEncoder().encode(c.text).length;
+      parts.push(c.text);
+    } else if (typeof c.blob === "string") {
+      const approx = Math.floor(c.blob.length * 3 / 4);
+      bytes += approx;
+      parts.push(`[binary ${c.mimeType ?? "application/octet-stream"} \xB7 ${approx} bytes]`);
+    }
+  }
+  const raw = parts.join("\n\n").trim();
+  if (!raw) return { text: "", mimeType, bytes, empty: true };
+  if (raw.startsWith("{") || raw.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length === 0) {
+        return { text: raw, mimeType, bytes, empty: true };
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.items) && parsed.items.length === 0) {
+        return { text: raw, mimeType, bytes, empty: true };
+      }
+      return { text: JSON.stringify(parsed, null, 2), mimeType, bytes, empty: false };
+    } catch {
+    }
+  }
+  return { text: raw, mimeType, bytes, empty: false };
+}
+function clipBody(text) {
+  return text.length > MAX_BODY_CHARS ? `${text.slice(0, MAX_BODY_CHARS)}
+\u2026(truncated)` : text;
+}
+function formatEmbeddedBody(d, fetched) {
+  if (fetched) {
+    return {
+      body: clipBody(fetched.text),
+      mimeType: fetched.mimeType,
+      bytes: fetched.bytes
+    };
+  }
+  if (d.payload.value !== void 0) {
+    const rendered = typeof d.payload.value === "string" ? d.payload.value : JSON.stringify(d.payload.value, null, 2);
+    return {
+      body: clipBody(rendered),
+      mimeType: typeof d.payload.mimeType === "string" ? d.payload.mimeType : void 0,
+      bytes: typeof d.payload.bytes === "number" ? d.payload.bytes : void 0
+    };
+  }
+  if (typeof d.payload.preview === "string") {
+    return {
+      body: clipBody(d.payload.preview),
+      mimeType: typeof d.payload.mimeType === "string" ? d.payload.mimeType : void 0,
+      bytes: typeof d.payload.bytes === "number" ? d.payload.bytes : void 0
+    };
+  }
+  return { body: clipBody(JSON.stringify(d.payload, null, 2)) };
+}
+function formatDeliveryMessage(d, fetched) {
+  const method = mcpMethodForTopic(d.topic);
+  const { body, mimeType, bytes } = formatEmbeddedBody(d, fetched);
+  const metaParts = [
+    `event: #${d.eventId}`,
+    `priority: ${d.priority}`,
+    d.coalescedCount && d.coalescedCount > 1 ? `coalesced: x${d.coalescedCount}` : "",
+    typeof d.payload.upstream === "string" ? `upstream: ${d.payload.upstream}` : "",
+    `source: ${d.source}`,
+    `scope: ${d.scope}`
+  ].filter(Boolean);
+  const resourceParts = [
+    typeof d.payload.uri === "string" ? `resource: ${d.payload.uri}` : "",
+    mimeType ? `mime: ${mimeType}` : "",
+    bytes !== void 0 ? `bytes: ${bytes}` : ""
+  ].filter(Boolean);
+  const headerLines = [
+    `[MCP Pulse \xB7 ${method}]`,
+    metaParts.join(" | "),
+    ...resourceParts.length > 0 ? [resourceParts.join(" | ")] : []
+  ];
+  return `${headerLines.join("\n")}
+---
+${body}`;
+}
+
 // src/glob.ts
 function globToRegExp(pattern) {
   const trimmed = pattern.trim();
@@ -41,12 +149,6 @@ function matchPattern(pattern, value) {
   return parts.some((p) => globToRegExp(p).test(value));
 }
 
-// src/store.ts
-import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import path2 from "node:path";
-import { DatabaseSync } from "node:sqlite";
-
 // src/paths.ts
 import { statSync } from "node:fs";
 import os from "node:os";
@@ -59,8 +161,15 @@ function resolveDataDir() {
 function resolveDbPath(dataDir = resolveDataDir()) {
   return path.join(dataDir, "pulse.db");
 }
+function resolveRuntimePath(dataDir = resolveDataDir()) {
+  return path.join(dataDir, "runtime.json");
+}
 
 // src/store.ts
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import path2 from "node:path";
+import { DatabaseSync } from "node:sqlite";
 var MAX_PAYLOAD_CHARS = 32 * 1024;
 var MAX_STORED_EVENTS = 1e3;
 function safeJsonParse(raw) {
@@ -809,20 +918,76 @@ function primaryWorkspace(payload) {
   const first = payload.workspacePaths?.find((p) => typeof p === "string" && p.trim());
   return first?.trim() || payload.cwd?.trim() || "";
 }
-function formatDeliveriesBlock(deliveries) {
-  const lines = [
-    `[MCP Pulse] ${deliveries.length} subscribed event(s) delivered for session ${deliveries[0].sessionId}:`
-  ];
-  for (const item of deliveries) {
-    const payloadText = JSON.stringify(item.payload);
-    const compactPayload = payloadText.length > 2500 ? `${payloadText.slice(0, 2500)}\u2026(truncated)` : payloadText;
-    const tag = item.priority === "urgent" ? "[URGENT] " : "";
-    const countTag = item.coalescedCount && item.coalescedCount > 1 ? `[x${item.coalescedCount}] ` : "";
-    lines.push(
-      `- #${item.eventId} ${tag}${countTag}${item.topic} (source=${item.source}, scope=${item.scope}): ${compactPayload}`
-    );
+function formatDeliveriesBlock(deliveries, renderedItems) {
+  const blocks = renderedItems ?? deliveries.map((item) => formatDeliveryMessage(item));
+  const sid = deliveries[0].sessionId;
+  return `[MCP Pulse] ${blocks.length} event(s) for session ${sid}
+
+${blocks.join("\n\n")}`;
+}
+async function readResourceViaIngress(dataDir, upstream, uri) {
+  const runtimePath = resolveRuntimePath(dataDir);
+  if (!existsSync(runtimePath)) return null;
+  let info;
+  try {
+    info = JSON.parse(readFileSync(runtimePath, "utf8"));
+  } catch {
+    return null;
   }
-  return lines.join("\n");
+  if (!info.httpUrl) return null;
+  const headers = { "Content-Type": "application/json" };
+  const token = process.env.MCP_PULSE_HTTP_TOKEN?.trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${info.httpUrl}/resource/read`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ upstream, uri }),
+    signal: AbortSignal.timeout(3e3)
+  });
+  if (!res.ok) return null;
+  const body = await res.json();
+  return Array.isArray(body.contents) ? body.contents : [];
+}
+async function enrichBareDeliveries(deliveries, dataDir) {
+  const kept = [];
+  const blocks = [];
+  for (const item of deliveries) {
+    if (!isBareResourceUpdate(item)) {
+      kept.push(item);
+      blocks.push(formatDeliveryMessage(item));
+      continue;
+    }
+    const upstream = String(item.payload.upstream);
+    const uri = String(item.payload.uri);
+    try {
+      const contents = await readResourceViaIngress(dataDir, upstream, uri);
+      if (!contents) {
+        process.stderr.write(
+          `[mcp-pulse hook] skipped bare resource update (${upstream} ${uri}): ingress unavailable
+`
+        );
+        continue;
+      }
+      const inspected = inspectResourceContents(contents);
+      if (inspected.empty) {
+        continue;
+      }
+      kept.push(item);
+      blocks.push(
+        formatDeliveryMessage(item, {
+          text: inspected.text,
+          mimeType: inspected.mimeType,
+          bytes: inspected.bytes
+        })
+      );
+    } catch (err) {
+      process.stderr.write(
+        `[mcp-pulse hook] skipped bare resource update (${upstream} ${uri}): ${err instanceof Error ? err.message : String(err)}
+`
+      );
+    }
+  }
+  return { kept, blocks };
 }
 async function readStdinText() {
   const chunks = [];
@@ -977,6 +1142,85 @@ async function main() {
   }
   const store = new PulseStore();
   try {
+    const eventName = payload.hookEventName ?? "";
+    const sessionId = payload.conversationId?.trim() || "";
+    const rootSessionId = payload.rootConversationId?.trim() || sessionId;
+    const workspace = primaryWorkspace(payload);
+    if (eventName === "PreInvocation" || eventName === "PostInvocation") {
+      if (!sessionId) {
+        process.stdout.write(`${JSON.stringify({ injectSteps: [] })}
+`);
+        return;
+      }
+      store.upsertSession({ sessionId, rootSessionId, workspacePath: workspace });
+      const channel = eventName === "PreInvocation" ? "hook_pre_invocation" : "hook_post_invocation";
+      const claimed = store.claimPendingDeliveries({
+        sessionId,
+        deliveryModes: ["hook", "both"],
+        channel,
+        limit: 8
+      });
+      if (claimed.length === 0) {
+        process.stdout.write(`${JSON.stringify({ injectSteps: [] })}
+`);
+        return;
+      }
+      const { kept, blocks } = await enrichBareDeliveries(claimed, store.dataDir);
+      if (kept.length === 0) {
+        process.stdout.write(`${JSON.stringify({ injectSteps: [] })}
+`);
+        return;
+      }
+      const out2 = {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: formatDeliveriesBlock(kept, blocks),
+              metadata: {
+                source: "mcp-pulse",
+                eventIds: kept.map((d) => d.eventId),
+                sessionId
+              }
+            }
+          }
+        ]
+      };
+      const hasUrgent = kept.some((d) => d.priority === "urgent");
+      const invocationNum = typeof payload.invocationNum === "number" ? payload.invocationNum : 0;
+      if (eventName === "PostInvocation" && hasUrgent && invocationNum < MAX_FORCE_CONTINUE_INVOCATIONS) {
+        out2.terminationBehavior = "force_continue";
+      }
+      process.stdout.write(`${JSON.stringify(out2)}
+`);
+      return;
+    }
+    if (eventName === "Stop") {
+      if (sessionId && payload.fullyIdle && !payload.continuationActive) {
+        const urgent = store.claimPendingDeliveries({
+          sessionId,
+          deliveryModes: ["hook", "both"],
+          channel: "hook_stop",
+          limit: 5,
+          urgentOnly: true
+        });
+        if (urgent.length > 0) {
+          const { kept, blocks } = await enrichBareDeliveries(urgent, store.dataDir);
+          if (kept.length > 0) {
+            process.stdout.write(
+              `${JSON.stringify({
+                decision: "continue",
+                reason: formatDeliveriesBlock(kept, blocks)
+              })}
+`
+            );
+            return;
+          }
+        }
+      }
+      process.stdout.write(`${JSON.stringify({ decision: "allow" })}
+`);
+      return;
+    }
     const out = processHookPayload(payload, store);
     process.stdout.write(`${JSON.stringify(out)}
 `);

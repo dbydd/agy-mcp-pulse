@@ -129,8 +129,8 @@ test("PostToolUse captures external MCP calls and skips self calls, then PreInvo
   });
   const steps = listenerPre.injectSteps as Array<{ systemMessage: { systemMessage: string } }>;
   assert.equal(steps.length, 1);
-  assert.match(steps[0]!.systemMessage.systemMessage, /mcp\.tool\.failed/);
-  assert.match(steps[0]!.systemMessage.systemMessage, /\[URGENT\]/);
+  assert.match(steps[0]!.systemMessage.systemMessage, /\[MCP Pulse · tools\/call\]/);
+  assert.match(steps[0]!.systemMessage.systemMessage, /priority: urgent/);
 
   // Second PreInvocation must not repeat the already-injected event.
   const listenerPre2 = runHook({
@@ -267,8 +267,9 @@ test("Hook formats coalesced bursts as [xN] and honors minPriority in PostToolUs
       injectSteps: Array<{ systemMessage: { systemMessage: string } }>;
     };
     assert.equal(burstOut.injectSteps.length, 1);
-    assert.match(burstOut.injectSteps[0]!.systemMessage.systemMessage, /\[x3\] watch\.tick/);
-    assert.match(burstOut.injectSteps[0]!.systemMessage.systemMessage, /"seq":3/);
+    assert.match(burstOut.injectSteps[0]!.systemMessage.systemMessage, /\[MCP Pulse · watch\.tick\]/);
+    assert.match(burstOut.injectSteps[0]!.systemMessage.systemMessage, /coalesced: x3/);
+    assert.match(burstOut.injectSteps[0]!.systemMessage.systemMessage, /"seq": 3/);
   } finally {
     rmSync(isoDir, { recursive: true, force: true });
   }

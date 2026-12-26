@@ -1,6 +1,13 @@
+import { existsSync, readFileSync } from "node:fs";
+import {
+  formatDeliveryMessage,
+  inspectResourceContents,
+  isBareResourceUpdate,
+} from "./format.ts";
 import { matchPattern } from "./glob.ts";
+import { resolveRuntimePath } from "./paths.ts";
 import { PulseStore } from "./store.ts";
-import type { DeliveryView } from "./types.ts";
+import type { DeliveryView, RuntimeInfo } from "./types.ts";
 
 interface HookToolCall {
   id?: string;
@@ -92,21 +99,91 @@ function primaryWorkspace(payload: HookPayload): string {
   return first?.trim() || payload.cwd?.trim() || "";
 }
 
-function formatDeliveriesBlock(deliveries: DeliveryView[]): string {
-  const lines: string[] = [
-    `[MCP Pulse] ${deliveries.length} subscribed event(s) delivered for session ${deliveries[0]!.sessionId}:`,
-  ];
-  for (const item of deliveries) {
-    const payloadText = JSON.stringify(item.payload);
-    const compactPayload =
-      payloadText.length > 2500 ? `${payloadText.slice(0, 2500)}…(truncated)` : payloadText;
-    const tag = item.priority === "urgent" ? "[URGENT] " : "";
-    const countTag = item.coalescedCount && item.coalescedCount > 1 ? `[x${item.coalescedCount}] ` : "";
-    lines.push(
-      `- #${item.eventId} ${tag}${countTag}${item.topic} (source=${item.source}, scope=${item.scope}): ${compactPayload}`,
-    );
+function formatDeliveriesBlock(
+  deliveries: DeliveryView[],
+  renderedItems?: string[],
+): string {
+  const blocks =
+    renderedItems ?? deliveries.map((item) => formatDeliveryMessage(item));
+  const sid = deliveries[0]!.sessionId;
+  return `[MCP Pulse] ${blocks.length} event(s) for session ${sid}\n\n${blocks.join("\n\n")}`;
+}
+
+async function readResourceViaIngress(
+  dataDir: string,
+  upstream: string,
+  uri: string,
+): Promise<Array<{ uri?: string; text?: string; blob?: string; mimeType?: string }> | null> {
+  const runtimePath = resolveRuntimePath(dataDir);
+  if (!existsSync(runtimePath)) return null;
+  let info: RuntimeInfo;
+  try {
+    info = JSON.parse(readFileSync(runtimePath, "utf8")) as RuntimeInfo;
+  } catch {
+    return null;
   }
-  return lines.join("\n");
+  if (!info.httpUrl) return null;
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = process.env.MCP_PULSE_HTTP_TOKEN?.trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch(`${info.httpUrl}/resource/read`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ upstream, uri }),
+    signal: AbortSignal.timeout(3_000),
+  });
+  if (!res.ok) return null;
+  const body = (await res.json()) as {
+    contents?: Array<{ uri?: string; text?: string; blob?: string; mimeType?: string }>;
+  };
+  return Array.isArray(body.contents) ? body.contents : [];
+}
+
+async function enrichBareDeliveries(
+  deliveries: DeliveryView[],
+  dataDir: string,
+): Promise<{ kept: DeliveryView[]; blocks: string[] }> {
+  const kept: DeliveryView[] = [];
+  const blocks: string[] = [];
+
+  for (const item of deliveries) {
+    if (!isBareResourceUpdate(item)) {
+      kept.push(item);
+      blocks.push(formatDeliveryMessage(item));
+      continue;
+    }
+    const upstream = String(item.payload.upstream);
+    const uri = String(item.payload.uri);
+    try {
+      const contents = await readResourceViaIngress(dataDir, upstream, uri);
+      if (!contents) {
+        process.stderr.write(
+          `[mcp-pulse hook] skipped bare resource update (${upstream} ${uri}): ingress unavailable\n`,
+        );
+        continue;
+      }
+      const inspected = inspectResourceContents(contents);
+      if (inspected.empty) {
+        continue;
+      }
+      kept.push(item);
+      blocks.push(
+        formatDeliveryMessage(item, {
+          text: inspected.text,
+          mimeType: inspected.mimeType,
+          bytes: inspected.bytes,
+        }),
+      );
+    } catch (err) {
+      process.stderr.write(
+        `[mcp-pulse hook] skipped bare resource update (${upstream} ${uri}): ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+  }
+
+  return { kept, blocks };
 }
 
 async function readStdinText(): Promise<string> {
@@ -300,6 +377,90 @@ async function main(): Promise<void> {
 
   const store = new PulseStore();
   try {
+    const eventName = payload.hookEventName ?? "";
+    const sessionId = payload.conversationId?.trim() || "";
+    const rootSessionId = payload.rootConversationId?.trim() || sessionId;
+    const workspace = primaryWorkspace(payload);
+
+    if (
+      eventName === "PreInvocation" ||
+      eventName === "PostInvocation"
+    ) {
+      if (!sessionId) {
+        process.stdout.write(`${JSON.stringify({ injectSteps: [] })}\n`);
+        return;
+      }
+      store.upsertSession({ sessionId, rootSessionId, workspacePath: workspace });
+      const channel =
+        eventName === "PreInvocation" ? "hook_pre_invocation" : "hook_post_invocation";
+      const claimed = store.claimPendingDeliveries({
+        sessionId,
+        deliveryModes: ["hook", "both"],
+        channel,
+        limit: 8,
+      });
+      if (claimed.length === 0) {
+        process.stdout.write(`${JSON.stringify({ injectSteps: [] })}\n`);
+        return;
+      }
+      const { kept, blocks } = await enrichBareDeliveries(claimed, store.dataDir);
+      if (kept.length === 0) {
+        process.stdout.write(`${JSON.stringify({ injectSteps: [] })}\n`);
+        return;
+      }
+      const out: Record<string, unknown> = {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: formatDeliveriesBlock(kept, blocks),
+              metadata: {
+                source: "mcp-pulse",
+                eventIds: kept.map((d) => d.eventId),
+                sessionId,
+              },
+            },
+          },
+        ],
+      };
+      const hasUrgent = kept.some((d) => d.priority === "urgent");
+      const invocationNum = typeof payload.invocationNum === "number" ? payload.invocationNum : 0;
+      if (
+        eventName === "PostInvocation" &&
+        hasUrgent &&
+        invocationNum < MAX_FORCE_CONTINUE_INVOCATIONS
+      ) {
+        out.terminationBehavior = "force_continue";
+      }
+      process.stdout.write(`${JSON.stringify(out)}\n`);
+      return;
+    }
+
+    if (eventName === "Stop") {
+      if (sessionId && payload.fullyIdle && !payload.continuationActive) {
+        const urgent = store.claimPendingDeliveries({
+          sessionId,
+          deliveryModes: ["hook", "both"],
+          channel: "hook_stop",
+          limit: 5,
+          urgentOnly: true,
+        });
+        if (urgent.length > 0) {
+          const { kept, blocks } = await enrichBareDeliveries(urgent, store.dataDir);
+          if (kept.length > 0) {
+            process.stdout.write(
+              `${JSON.stringify({
+                decision: "continue",
+                reason: formatDeliveriesBlock(kept, blocks),
+              })}\n`,
+            );
+            return;
+          }
+        }
+      }
+      process.stdout.write(`${JSON.stringify({ decision: "allow" })}\n`);
+      return;
+    }
+
     const out = processHookPayload(payload, store);
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } finally {

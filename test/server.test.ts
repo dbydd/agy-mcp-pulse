@@ -473,6 +473,71 @@ test("MCP Pulse stdio server bridges upstreams, prompts, resources, HTTP ingress
     const hookOut = JSON.parse(hookOutText.trim()) as Json;
     assert.deepEqual(hookOut.injectSteps, []);
 
+    // 8. Even with includeContent=false (URI-only shared DB), hook.mjs fetches live resource value
+    // via loopback POST /resource/read and formats an explicit MCP header + body for the agent,
+    // while suppressing empty updates.
+    await client.callTool("pulse_resource_watch", {
+      upstream: "mock-up",
+      uri: "mock://note",
+      mode: "subscribe",
+      includeContent: false,
+    });
+    await client.callTool("pulse_subscribe", {
+      topicPattern: "upstream.mock-up.resource.updated",
+      _sessionId: "hook_enrich_sess",
+      _rootSessionId: "hook_enrich_sess",
+    });
+    writeFileSync(
+      mockResourceFile,
+      JSON.stringify({ items: [{ cursor: 7, author: "user", title: "need value" }], cursor: 7 }),
+      "utf8",
+    );
+    await client.callTool("pulse_upstream_call_tool", {
+      upstream: "mock-up",
+      tool: "trigger_update",
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    const runHookAsync = async (payload: Json): Promise<Json> => {
+      const proc = spawn(process.execPath, [HOOK_BIN], {
+        cwd: PLUGIN_ROOT,
+        env: { ...process.env, MCP_PULSE_DATA_DIR: dataDir },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      proc.stdin.end(JSON.stringify(payload));
+      const out = await new Promise<string>((resolve) => {
+        let buf = "";
+        proc.stdout.setEncoding("utf8");
+        proc.stdout.on("data", (d) => (buf += d));
+        proc.on("close", () => resolve(buf));
+      });
+      return JSON.parse(out.trim()) as Json;
+    };
+
+    const enrichedHook = await runHookAsync({
+      hookEventName: "PreInvocation",
+      conversationId: "hook_enrich_sess",
+    });
+    const enrichedText = enrichedHook.injectSteps[0].systemMessage.systemMessage as string;
+    assert.match(enrichedText, /\[MCP Pulse · notifications\/resources\/updated\]/);
+    assert.match(enrichedText, /resource: mock:\/\/note/);
+    assert.match(enrichedText, /"title": "need value"/);
+
+    // Empty inbox resource update must not inject a bare message into agent context.
+    writeFileSync(mockResourceFile, JSON.stringify({ items: [], cursor: 7 }), "utf8");
+    await client.callTool("pulse_upstream_call_tool", {
+      upstream: "mock-up",
+      tool: "trigger_update",
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    const emptyHook = await runHookAsync({
+      hookEventName: "PreInvocation",
+      conversationId: "hook_enrich_sess",
+    });
+    assert.deepEqual(emptyHook.injectSteps, []);
+
     assert.deepEqual(client.stdoutNoise, []);
   } finally {
     await client.close();
