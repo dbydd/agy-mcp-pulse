@@ -12,6 +12,7 @@ import { z } from "zod/v4";
 import { removePulseSource, upsertPulseSource } from "./configDiscovery.ts";
 import { formatDeliveryMessage } from "./format.ts";
 import { matchPattern } from "./glob.ts";
+import { processDeliveries } from "./handler.ts";
 import { LocalEventIngress } from "./ingress.ts";
 import { resolveWorkspaceRoot } from "./paths.ts";
 import { PulseStore } from "./store.ts";
@@ -279,6 +280,7 @@ export async function createPulseServer() {
         minPriority: z.enum(["normal", "urgent"]).optional().describe("Set 'urgent' to drop normal-priority events before queueing."),
         coalesce: z.boolean().optional().describe("Fold pending bursts with the same (topic, source) into the latest event with [xN] count on delivery."),
         once: z.boolean().optional().describe("Auto-disable this subscription atomically on the first matching event."),
+        handlerCommand: z.string().optional().describe("Optional shell command executed per delivery (event JSON on stdin; stdout becomes the message; empty stdout or {\"drop\":true} drops the event). Env provides MCP_PULSE_INGRESS_URL for POST /resource/read."),
         maxBatch: z.number().int().min(1).max(50).optional().describe("Max events per injection batch."),
         sessionId: z.string().optional().describe("Optional fallback session ID when hooks are inactive."),
         ...hiddenContextSchema,
@@ -298,6 +300,7 @@ export async function createPulseServer() {
           minPriority: args.minPriority as EventPriority | undefined,
           coalesce: args.coalesce,
           once: args.once,
+          handlerCommand: args.handlerCommand,
           maxBatch: args.maxBatch,
         });
         const flags = [
@@ -306,6 +309,7 @@ export async function createPulseServer() {
           sub.minPriority === "urgent" ? "minPriority=urgent" : "",
           sub.coalesce ? "coalesce=true" : "",
           sub.once ? "once=true" : "",
+          sub.handlerCommand ? `handler=${sub.handlerCommand}` : "",
         ]
           .filter(Boolean)
           .join(", ");
@@ -378,6 +382,7 @@ export async function createPulseServer() {
                 s.minPriority === "urgent" ? "urgent-only" : "",
                 s.coalesce ? "coalesce" : "",
                 s.once ? "once" : "",
+                s.handlerCommand ? `handler="${s.handlerCommand}"` : "",
               ]
                 .filter(Boolean)
                 .join(",");
@@ -467,9 +472,32 @@ export async function createPulseServer() {
           limit: args.limit ?? 15,
           peekOnly: !drain,
         });
-        const text = deliveries.length
-          ? deliveries.map((d) => formatDeliveryMessage(d)).join("\n\n")
-          : `No pending events for session ${ctx.sessionId}.`;
+        if (deliveries.length === 0) {
+          return ok(`No pending events for session ${ctx.sessionId}.`, {
+            sessionId: ctx.sessionId,
+            drained: drain,
+            deliveries,
+          });
+        }
+        if (drain) {
+          const processed = await processDeliveries(deliveries, {
+            store,
+            ingressUrl: ingress.getInfo().httpUrl,
+            readResource: async (u, uri) => (await upstreams.readResource(u, uri)).contents ?? [],
+          });
+          const text = processed.items.length
+            ? processed.items.map((i) => i.message).join("\n\n")
+            : `No actionable events after handler filtering (${processed.skipped} skipped).`;
+          return ok(text, {
+            sessionId: ctx.sessionId,
+            drained: drain,
+            deliveries,
+            items: processed.items,
+            skipped: processed.skipped,
+            errors: processed.errors,
+          });
+        }
+        const text = deliveries.map((d) => formatDeliveryMessage(d)).join("\n\n");
         return ok(text, { sessionId: ctx.sessionId, drained: drain, deliveries });
       } catch (err) {
         return fail(`pulse_poll_events failed: ${errMsg(err)}`);
@@ -521,12 +549,22 @@ export async function createPulseServer() {
             topicPattern: pattern || undefined,
           });
           if (matched.length > 0) {
-            const text = matched.map((d) => formatDeliveryMessage(d)).join("\n\n");
-            return ok(`Received ${matched.length} event(s):\n${text}`, {
-              timedOut: false,
-              sessionId: ctx.sessionId,
-              deliveries: matched,
+            const processed = await processDeliveries(matched, {
+              store,
+              ingressUrl: ingress.getInfo().httpUrl,
+              readResource: async (u, uri) => (await upstreams.readResource(u, uri)).contents ?? [],
             });
+            if (processed.items.length > 0) {
+              const text = processed.items.map((i) => i.message).join("\n\n");
+              return ok(`Received ${processed.items.length} event(s):\n\n${text}`, {
+                timedOut: false,
+                sessionId: ctx.sessionId,
+                deliveries: matched,
+                items: processed.items,
+                skipped: processed.skipped,
+                errors: processed.errors,
+              });
+            }
           }
 
           const remaining = deadline - Date.now();
@@ -869,7 +907,20 @@ export async function createPulseServer() {
           channel: "app_wake",
           limit: args.limit ?? 5,
         });
-        return ok(`claimed ${claimed.length}`, { claimed });
+        if (claimed.length === 0) {
+          return ok("claimed 0", { claimed, items: [], skipped: 0, errors: [] });
+        }
+        const processed = await processDeliveries(claimed, {
+          store,
+          ingressUrl: ingress.getInfo().httpUrl,
+          readResource: async (u, uri) => (await upstreams.readResource(u, uri)).contents ?? [],
+        });
+        return ok(`claimed ${claimed.length}, rendered ${processed.items.length}`, {
+          claimed,
+          items: processed.items,
+          skipped: processed.skipped,
+          errors: processed.errors,
+        });
       } catch (err) {
         return fail(`app_claim_wake_events failed: ${errMsg(err)}`);
       }
@@ -904,7 +955,7 @@ export async function createPulseServer() {
       title: "App-only: manage subscriptions",
       description: "App-only: create, toggle, or delete a subscription from the UI.",
       inputSchema: {
-        action: z.enum(["create", "toggle", "delete"]),
+        action: z.enum(["create", "toggle", "delete", "set_handler"]),
         id: z.string().optional(),
         sessionId: z.string().optional(),
         rootSessionId: z.string().optional(),
@@ -915,6 +966,7 @@ export async function createPulseServer() {
         minPriority: z.enum(["normal", "urgent"]).optional(),
         coalesce: z.boolean().optional(),
         once: z.boolean().optional(),
+        handlerCommand: z.string().nullable().optional(),
         enabled: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
@@ -935,8 +987,14 @@ export async function createPulseServer() {
             minPriority: args.minPriority as EventPriority | undefined,
             coalesce: args.coalesce,
             once: args.once,
+            handlerCommand: args.handlerCommand,
           });
           return ok(`created ${sub.id}`, { subscription: sub });
+        }
+        if (args.action === "set_handler") {
+          if (!args.id) return fail("id is required");
+          const sub = store.setSubscriptionHandler(args.id, args.handlerCommand ?? null);
+          return ok(`updated handler for ${args.id}`, { subscription: sub });
         }
         if (args.action === "toggle") {
           if (!args.id) return fail("id is required");

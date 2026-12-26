@@ -538,6 +538,82 @@ test("MCP Pulse stdio server bridges upstreams, prompts, resources, HTTP ingress
     });
     assert.deepEqual(emptyHook.injectSteps, []);
 
+    // 9. Custom per-subscription handlerCommand extracts via loopback /resource/read,
+    // tracks its own cursor, formats custom output, and drops duplicates with empty stdout.
+    const cursorFile = path.join(tempRoot, "handler-cursor.txt");
+    const handlerScript = path.join(tempRoot, "extract-handler.mjs");
+    writeFileSync(
+      handlerScript,
+      `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const raw = await new Promise((r) => { let s = ""; process.stdin.on("data", (d) => s += d); process.stdin.on("end", () => r(s)); });
+const evt = JSON.parse(raw);
+const url = process.env.MCP_PULSE_INGRESS_URL || evt.ingressUrl;
+const resp = await fetch(url + "/resource/read", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ upstream: evt.payload.upstream, uri: evt.payload.uri }),
+});
+const body = await resp.json();
+const parsed = JSON.parse(body.contents[0].text);
+const prev = existsSync(${JSON.stringify(cursorFile)}) ? Number(readFileSync(${JSON.stringify(cursorFile)}, "utf8")) : 0;
+const fresh = (parsed.items || []).filter((it) => it.cursor > prev);
+if (fresh.length === 0) process.exit(0);
+writeFileSync(${JSON.stringify(cursorFile)}, String(Math.max(...fresh.map((it) => it.cursor))));
+console.log(JSON.stringify({ message: "[CUSTOM EXTRACT] " + fresh.map((it) => it.author + ": " + it.title).join("; "), priority: "urgent" }));
+`,
+      "utf8",
+    );
+    await client.callTool("pulse_subscribe", {
+      topicPattern: "upstream.mock-up.resource.updated",
+      handlerCommand: `${process.execPath} ${handlerScript}`,
+      _sessionId: "handler_sess",
+      _rootSessionId: "handler_sess",
+    });
+
+    writeFileSync(
+      mockResourceFile,
+      JSON.stringify({
+        items: [
+          { cursor: 10, author: "codex", title: "old msg" },
+          { cursor: 11, author: "user", title: "new msg" },
+        ],
+        cursor: 11,
+      }),
+      "utf8",
+    );
+    await client.callTool("pulse_upstream_call_tool", {
+      upstream: "mock-up",
+      tool: "trigger_update",
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    const wakeHandled = await client.callTool("app_claim_wake_events", {
+      sessionId: "handler_sess",
+      limit: 5,
+    });
+    assert.equal(wakeHandled.structuredContent.items.length, 1);
+    assert.equal(wakeHandled.structuredContent.items[0].usedHandler, true);
+    assert.equal(wakeHandled.structuredContent.items[0].priority, "urgent");
+    assert.equal(
+      wakeHandled.structuredContent.items[0].message,
+      "[CUSTOM EXTRACT] codex: old msg; user: new msg",
+    );
+
+    // Re-trigger with NO newer cursor -> handler prints empty stdout -> dropped cleanly!
+    await client.callTool("pulse_upstream_call_tool", {
+      upstream: "mock-up",
+      tool: "trigger_update",
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    const hookDropped = await runHookAsync({
+      hookEventName: "PreInvocation",
+      conversationId: "handler_sess",
+    });
+    assert.deepEqual(hookDropped.injectSteps, []);
+
     assert.deepEqual(client.stdoutNoise, []);
   } finally {
     await client.close();

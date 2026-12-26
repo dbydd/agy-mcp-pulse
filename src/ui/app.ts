@@ -6,11 +6,7 @@ import {
   type McpUiHostContext,
   type StandardSchemaV1,
 } from "@modelcontextprotocol/ext-apps";
-import {
-  formatDeliveryMessage,
-  inspectResourceContents,
-  isBareResourceUpdate,
-} from "../format.ts";
+import { formatDeliveryMessage } from "../format.ts";
 import type {
   DeliveryView,
   PromptSummary,
@@ -74,7 +70,7 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let statusMessage = "";
 let statusIsError = false;
 let wakeInFlight = false;
-const lastWakeContentByUri = new Map<string, string>();
+const lastWakeTextByTopic = new Map<string, string>();
 
 // Explorer tab state
 let explorerUpstream = "";
@@ -153,61 +149,38 @@ async function maybeAutoWake(): Promise<void> {
 
   wakeInFlight = true;
   try {
-    const claimedRes = await callAppTool<{ claimed?: DeliveryView[] }>(
-      "app_claim_wake_events",
-      { sessionId: selectedSessionId, limit: 5 },
-    );
-    const claimed = claimedRes.claimed ?? [];
-    if (claimed.length === 0) return;
+    const claimedRes = await callAppTool<{
+      claimed?: DeliveryView[];
+      items?: Array<{
+        deliveryId: number;
+        eventId: number;
+        topic: string;
+        priority: string;
+        message: string;
+        usedHandler: boolean;
+      }>;
+      skipped?: number;
+      errors?: string[];
+    }>("app_claim_wake_events", { sessionId: selectedSessionId, limit: 5 });
 
+    const rendered = claimedRes.items ?? [];
     const blocks: string[] = [];
-    let skippedCount = 0;
+    let deduped = 0;
 
-    for (const d of claimed) {
-      if (isBareResourceUpdate(d)) {
-        const upstream = String(d.payload.upstream);
-        const uri = String(d.payload.uri);
-        const cacheKey = `${upstream}\0${uri}`;
-        try {
-          const readRes = await callAppTool<{
-            contents?: Array<{ uri?: string; text?: string; blob?: string; mimeType?: string }>;
-          }>("app_browse_upstream", {
-            upstream,
-            action: "read_resource",
-            uri,
-          });
-          const inspected = inspectResourceContents(readRes.contents);
-          if (inspected.empty) {
-            skippedCount += 1;
-            setStatus(`Skipped empty resource update: ${uri}`);
-            continue;
-          }
-          if (lastWakeContentByUri.get(cacheKey) === inspected.text) {
-            skippedCount += 1;
-            setStatus(`Skipped unchanged resource update: ${uri}`);
-            continue;
-          }
-          lastWakeContentByUri.set(cacheKey, inspected.text);
-          blocks.push(
-            formatDeliveryMessage(d, {
-              text: inspected.text,
-              mimeType: inspected.mimeType,
-              bytes: inspected.bytes,
-            }),
-          );
-        } catch (err) {
-          // Never dump a bare `{ upstream, uri }` update into chat context when value fetch fails.
-          skippedCount += 1;
-          setStatus(
-            `Skipped bare update (${uri}): ${err instanceof Error ? err.message : String(err)}`,
-            true,
-          );
+    for (const item of rendered) {
+      if (!item.usedHandler && item.topic.endsWith(".resource.updated")) {
+        const bodyKey = `${selectedSessionId}\0${item.topic}`;
+        const bodyPart = item.message.split("\n---\n")[1] ?? item.message;
+        if (lastWakeTextByTopic.get(bodyKey) === bodyPart) {
+          deduped += 1;
+          continue;
         }
-        continue;
+        lastWakeTextByTopic.set(bodyKey, bodyPart);
       }
-      blocks.push(formatDeliveryMessage(d));
+      blocks.push(item.message);
     }
 
+    const totalSkipped = (claimedRes.skipped ?? 0) + deduped;
     if (blocks.length > 0) {
       const text = `[MCP Pulse Auto-Wake] ${blocks.length} event(s) for session ${selectedSessionId}\n\n${blocks.join("\n\n")}`;
       await app.sendMessage({
@@ -215,11 +188,14 @@ async function maybeAutoWake(): Promise<void> {
         content: [{ type: "text", text }],
       });
       setStatus(
-        `Auto-woke session ${shortId(selectedSessionId)} with ${blocks.length} event(s)${skippedCount ? ` (${skippedCount} bare/empty skipped)` : ""}.`,
+        `Auto-woke session ${shortId(selectedSessionId)} with ${blocks.length} event(s)${totalSkipped ? ` (${totalSkipped} filtered/skipped)` : ""}.`,
       );
+    } else if ((claimedRes.errors?.length ?? 0) > 0) {
+      setStatus(claimedRes.errors![0]!, true);
+    } else if (totalSkipped > 0) {
+      setStatus(`Skipped ${totalSkipped} empty/filtered event(s).`);
     }
 
-    // Refresh delivery statuses right after wake / suppression.
     state = await callAppTool<PulseUiState>("app_get_state", {
       sessionId: selectedSessionId,
       recentLimit: 80,
@@ -348,6 +324,7 @@ function renderSubscriptionsTab(s: PulseUiState): string {
         </label>
         <button id="btn-add-sub" class="mp-btn primary">Subscribe</button>
       </div>
+      <input id="sub-handler" class="mp-input mp-mono" placeholder="handler hook cmd (opt), e.g. python3 .agents/handlers/extract.py (empty stdout drops event)" />
     </div>
   `;
 
@@ -366,6 +343,7 @@ function renderSubscriptionsTab(s: PulseUiState): string {
             ${sub.minPriority === "urgent" ? `<span class="mp-pill err">urgent-only</span>` : ""}
             ${sub.coalesce ? `<span class="mp-pill info">coalesce</span>` : ""}
             ${sub.once ? `<span class="mp-pill warn">once</span>` : ""}
+            ${sub.handlerCommand ? `<span class="mp-pill ok">handler</span>` : ""}
           </div>
           <div class="mp-row">
             <button class="mp-btn" data-toggle-sub="${esc(sub.id)}" data-next-enabled="${sub.enabled ? "0" : "1"}">${sub.enabled ? "Pause" : "Enable"}</button>
@@ -373,6 +351,10 @@ function renderSubscriptionsTab(s: PulseUiState): string {
           </div>
         </div>
         <div class="mp-muted">session=${esc(sub.sessionId)} · root=${esc(shortId(sub.rootSessionId))}${sub.sourceFilter ? ` · source=${esc(sub.sourceFilter)}` : ""}</div>
+        <div class="mp-row">
+          <input class="mp-input mp-mono" style="flex:1;min-width:160px" data-handler-input="${esc(sub.id)}" value="${esc(sub.handlerCommand ?? "")}" placeholder="handler command (empty = default formatter)" />
+          <button class="mp-btn" data-save-handler="${esc(sub.id)}">Save Handler</button>
+        </div>
       </div>
     `,
         )
@@ -750,6 +732,7 @@ function bindEvents(): void {
     const minPriority = (document.getElementById("sub-prio") as HTMLSelectElement).value;
     const coalesce = (document.getElementById("sub-coalesce") as HTMLInputElement).checked;
     const once = (document.getElementById("sub-once") as HTMLInputElement).checked;
+    const handlerCommand = (document.getElementById("sub-handler") as HTMLInputElement).value.trim();
     try {
       await callAppTool("app_manage_subscription", {
         action: "create",
@@ -761,6 +744,7 @@ function bindEvents(): void {
         minPriority,
         coalesce,
         once,
+        handlerCommand: handlerCommand || undefined,
       });
       setStatus(`Subscribed to "${topicPattern}".`);
       await refreshState(false);
@@ -768,6 +752,26 @@ function bindEvents(): void {
       setStatus(err instanceof Error ? err.message : String(err), true);
       render();
     }
+  });
+
+  root.querySelectorAll<HTMLElement>("[data-save-handler]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.saveHandler ?? "";
+      const input = root.querySelector<HTMLInputElement>(`[data-handler-input="${CSS.escape(id)}"]`);
+      const cmd = input?.value.trim() || null;
+      try {
+        await callAppTool("app_manage_subscription", {
+          action: "set_handler",
+          id,
+          handlerCommand: cmd,
+        });
+        setStatus(cmd ? `Saved handler for ${id}.` : `Cleared handler for ${id}.`);
+        await refreshState(false);
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err), true);
+        render();
+      }
+    };
   });
 
   root.querySelectorAll<HTMLElement>("[data-toggle-sub]").forEach((btn) => {

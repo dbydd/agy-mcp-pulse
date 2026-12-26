@@ -31,6 +31,7 @@ export interface SubscriptionRecord {
   minPriority: EventPriority;
   coalesce: boolean;
   once: boolean;
+  handlerCommand: string | null;
   maxBatch: number;
   enabled: boolean;
   createdAt: number;

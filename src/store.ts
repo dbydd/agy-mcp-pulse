@@ -39,6 +39,7 @@ export interface SubscribeInput {
   minPriority?: EventPriority;
   coalesce?: boolean;
   once?: boolean;
+  handlerCommand?: string | null;
   maxBatch?: number;
 }
 
@@ -116,6 +117,7 @@ export class PulseStore {
         min_priority TEXT NOT NULL DEFAULT 'normal',
         coalesce INTEGER NOT NULL DEFAULT 0,
         once INTEGER NOT NULL DEFAULT 0,
+        handler_command TEXT,
         max_batch INTEGER NOT NULL DEFAULT 8,
         enabled INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
@@ -201,6 +203,9 @@ export class PulseStore {
       this.db.exec(
         `ALTER TABLE subscriptions ADD COLUMN once INTEGER NOT NULL DEFAULT 0;`,
       );
+    }
+    if (!subCols.has("handler_command")) {
+      this.db.exec(`ALTER TABLE subscriptions ADD COLUMN handler_command TEXT;`);
     }
 
     const watchCols = new Set(
@@ -327,6 +332,10 @@ export class PulseStore {
     const minPriority: EventPriority = input.minPriority === "urgent" ? "urgent" : "normal";
     const coalesce = input.coalesce ? 1 : 0;
     const once = input.once ? 1 : 0;
+    const handlerCommand =
+      input.handlerCommand === undefined
+        ? undefined
+        : input.handlerCommand?.trim() || null;
     const maxBatch = Math.max(1, Math.min(50, input.maxBatch ?? 8));
 
     this.upsertSession({ sessionId: input.sessionId, rootSessionId });
@@ -334,33 +343,48 @@ export class PulseStore {
     // Upsert by (session_id, topic_pattern, source_filter, scope_filter) so repeated subscribes stay idempotent.
     const existing = this.db
       .prepare(
-        `SELECT id FROM subscriptions
+        `SELECT id, handler_command FROM subscriptions
          WHERE session_id = ? AND topic_pattern = ?
            AND COALESCE(source_filter, '') = COALESCE(?, '')
            AND scope_filter = ?`,
       )
       .get(input.sessionId, input.topicPattern.trim(), sourceFilter, scopeFilter) as
-      | { id: string }
+      | { id: string; handler_command: string | null }
       | undefined;
 
     const id = existing?.id ?? `sub_${randomUUID().slice(0, 8)}`;
+    const nextHandler =
+      handlerCommand !== undefined
+        ? handlerCommand
+        : existing?.handler_command ?? null;
     if (existing) {
       this.db
         .prepare(
           `UPDATE subscriptions
            SET root_session_id = ?, delivery_mode = ?, min_priority = ?,
-               coalesce = ?, once = ?, max_batch = ?, enabled = 1, updated_at = ?
+               coalesce = ?, once = ?, handler_command = ?, max_batch = ?,
+               enabled = 1, updated_at = ?
            WHERE id = ?`,
         )
-        .run(rootSessionId, deliveryMode, minPriority, coalesce, once, maxBatch, now, id);
+        .run(
+          rootSessionId,
+          deliveryMode,
+          minPriority,
+          coalesce,
+          once,
+          nextHandler,
+          maxBatch,
+          now,
+          id,
+        );
     } else {
       this.db
         .prepare(
           `INSERT INTO subscriptions (
              id, session_id, root_session_id, topic_pattern, source_filter,
-             scope_filter, delivery_mode, min_priority, coalesce, once, max_batch,
-             enabled, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+             scope_filter, delivery_mode, min_priority, coalesce, once,
+             handler_command, max_batch, enabled, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         )
         .run(
           id,
@@ -373,6 +397,7 @@ export class PulseStore {
           minPriority,
           coalesce,
           once,
+          nextHandler,
           maxBatch,
           now,
           now,
@@ -393,6 +418,16 @@ export class PulseStore {
     this.db
       .prepare(`UPDATE subscriptions SET enabled = ?, updated_at = ? WHERE id = ?`)
       .run(enabled ? 1 : 0, Date.now(), id);
+    return this.getSubscription(id);
+  }
+
+  setSubscriptionHandler(
+    id: string,
+    handlerCommand: string | null,
+  ): SubscriptionRecord | null {
+    this.db
+      .prepare(`UPDATE subscriptions SET handler_command = ?, updated_at = ? WHERE id = ?`)
+      .run(handlerCommand?.trim() || null, Date.now(), id);
     return this.getSubscription(id);
   }
 
@@ -449,6 +484,7 @@ export class PulseStore {
       minPriority: row.min_priority === "urgent" ? "urgent" : "normal",
       coalesce: Number(row.coalesce ?? 0) === 1,
       once: Number(row.once ?? 0) === 1,
+      handlerCommand: row.handler_command ? String(row.handler_command) : null,
       maxBatch: Number(row.max_batch ?? 8),
       enabled: Number(row.enabled) === 1,
       createdAt: Number(row.created_at),

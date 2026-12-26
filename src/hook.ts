@@ -1,10 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
-import {
-  formatDeliveryMessage,
-  inspectResourceContents,
-  isBareResourceUpdate,
-} from "./format.ts";
+import { formatDeliveryMessage } from "./format.ts";
 import { matchPattern } from "./glob.ts";
+import { processDeliveries } from "./handler.ts";
 import { resolveRuntimePath } from "./paths.ts";
 import { PulseStore } from "./store.ts";
 import type { DeliveryView, RuntimeInfo } from "./types.ts";
@@ -139,51 +136,6 @@ async function readResourceViaIngress(
     contents?: Array<{ uri?: string; text?: string; blob?: string; mimeType?: string }>;
   };
   return Array.isArray(body.contents) ? body.contents : [];
-}
-
-async function enrichBareDeliveries(
-  deliveries: DeliveryView[],
-  dataDir: string,
-): Promise<{ kept: DeliveryView[]; blocks: string[] }> {
-  const kept: DeliveryView[] = [];
-  const blocks: string[] = [];
-
-  for (const item of deliveries) {
-    if (!isBareResourceUpdate(item)) {
-      kept.push(item);
-      blocks.push(formatDeliveryMessage(item));
-      continue;
-    }
-    const upstream = String(item.payload.upstream);
-    const uri = String(item.payload.uri);
-    try {
-      const contents = await readResourceViaIngress(dataDir, upstream, uri);
-      if (!contents) {
-        process.stderr.write(
-          `[mcp-pulse hook] skipped bare resource update (${upstream} ${uri}): ingress unavailable\n`,
-        );
-        continue;
-      }
-      const inspected = inspectResourceContents(contents);
-      if (inspected.empty) {
-        continue;
-      }
-      kept.push(item);
-      blocks.push(
-        formatDeliveryMessage(item, {
-          text: inspected.text,
-          mimeType: inspected.mimeType,
-          bytes: inspected.bytes,
-        }),
-      );
-    } catch (err) {
-      process.stderr.write(
-        `[mcp-pulse hook] skipped bare resource update (${upstream} ${uri}): ${err instanceof Error ? err.message : String(err)}\n`,
-      );
-    }
-  }
-
-  return { kept, blocks };
 }
 
 async function readStdinText(): Promise<string> {
@@ -403,8 +355,11 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify({ injectSteps: [] })}\n`);
         return;
       }
-      const { kept, blocks } = await enrichBareDeliveries(claimed, store.dataDir);
-      if (kept.length === 0) {
+      const processed = await processDeliveries(claimed, {
+        store,
+        readResource: (upstream, uri) => readResourceViaIngress(store.dataDir, upstream, uri),
+      });
+      if (processed.items.length === 0) {
         process.stdout.write(`${JSON.stringify({ injectSteps: [] })}\n`);
         return;
       }
@@ -412,17 +367,17 @@ async function main(): Promise<void> {
         injectSteps: [
           {
             systemMessage: {
-              systemMessage: formatDeliveriesBlock(kept, blocks),
+              systemMessage: `[MCP Pulse] ${processed.items.length} event(s) for session ${sessionId}\n\n${processed.items.map((i) => i.message).join("\n\n")}`,
               metadata: {
                 source: "mcp-pulse",
-                eventIds: kept.map((d) => d.eventId),
+                eventIds: processed.items.map((d) => d.eventId),
                 sessionId,
               },
             },
           },
         ],
       };
-      const hasUrgent = kept.some((d) => d.priority === "urgent");
+      const hasUrgent = processed.items.some((d) => d.priority === "urgent");
       const invocationNum = typeof payload.invocationNum === "number" ? payload.invocationNum : 0;
       if (
         eventName === "PostInvocation" &&
@@ -445,12 +400,15 @@ async function main(): Promise<void> {
           urgentOnly: true,
         });
         if (urgent.length > 0) {
-          const { kept, blocks } = await enrichBareDeliveries(urgent, store.dataDir);
-          if (kept.length > 0) {
+          const processed = await processDeliveries(urgent, {
+            store,
+            readResource: (upstream, uri) => readResourceViaIngress(store.dataDir, upstream, uri),
+          });
+          if (processed.items.length > 0) {
             process.stdout.write(
               `${JSON.stringify({
                 decision: "continue",
-                reason: formatDeliveriesBlock(kept, blocks),
+                reason: `[MCP Pulse] ${processed.items.length} event(s) for session ${sessionId}\n\n${processed.items.map((i) => i.message).join("\n\n")}`,
               })}\n`,
             );
             return;

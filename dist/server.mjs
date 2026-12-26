@@ -7793,7 +7793,7 @@ var require_cross_spawn = __commonJS({
     var cp = __require("child_process");
     var parse3 = require_parse();
     var enoent = require_enoent();
-    function spawn2(command, args, options) {
+    function spawn3(command, args, options) {
       const parsed = parse3(command, args, options);
       const spawned = cp.spawn(parsed.command, parsed.args, parsed.options);
       enoent.hookChildProcess(spawned, parsed);
@@ -7805,8 +7805,8 @@ var require_cross_spawn = __commonJS({
       result.error = result.error || enoent.verifyENOENTSync(result.status, parsed);
       return result;
     }
-    module.exports = spawn2;
-    module.exports.spawn = spawn2;
+    module.exports = spawn3;
+    module.exports.spawn = spawn3;
     module.exports.sync = spawnSync;
     module.exports._parse = parse3;
     module.exports._enoent = enoent;
@@ -29164,6 +29164,41 @@ function mcpMethodForTopic(topic) {
   if (topic === "mcp.tool.completed" || topic === "mcp.tool.failed") return "tools/call";
   return topic;
 }
+function isBareResourceUpdate(d) {
+  return (d.topic.endsWith(".resource.updated") || d.topic.endsWith(".resource.changed")) && typeof d.payload.upstream === "string" && typeof d.payload.uri === "string" && d.payload.value === void 0 && d.payload.preview === void 0;
+}
+function inspectResourceContents(contents) {
+  let bytes = 0;
+  let mimeType;
+  const parts = [];
+  for (const c of contents ?? []) {
+    mimeType ??= c.mimeType;
+    if (typeof c.text === "string") {
+      bytes += new TextEncoder().encode(c.text).length;
+      parts.push(c.text);
+    } else if (typeof c.blob === "string") {
+      const approx = Math.floor(c.blob.length * 3 / 4);
+      bytes += approx;
+      parts.push(`[binary ${c.mimeType ?? "application/octet-stream"} \xB7 ${approx} bytes]`);
+    }
+  }
+  const raw = parts.join("\n\n").trim();
+  if (!raw) return { text: "", mimeType, bytes, empty: true };
+  if (raw.startsWith("{") || raw.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length === 0) {
+        return { text: raw, mimeType, bytes, empty: true };
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.items) && parsed.items.length === 0) {
+        return { text: raw, mimeType, bytes, empty: true };
+      }
+      return { text: JSON.stringify(parsed, null, 2), mimeType, bytes, empty: false };
+    } catch {
+    }
+  }
+  return { text: raw, mimeType, bytes, empty: false };
+}
 function clipBody(text) {
   return text.length > MAX_BODY_CHARS ? `${text.slice(0, MAX_BODY_CHARS)}
 \u2026(truncated)` : text;
@@ -29217,6 +29252,221 @@ function formatDeliveryMessage(d, fetched) {
   return `${headerLines.join("\n")}
 ---
 ${body}`;
+}
+
+// src/handler.ts
+import { spawn } from "node:child_process";
+import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
+var HANDLER_TIMEOUT_MS = 1e4;
+var HANDLER_MAX_STDOUT_BYTES = 128 * 1024;
+var MAX_MESSAGE_CHARS = 4e3;
+function readRuntimeUrl(dataDir) {
+  const runtimePath = resolveRuntimePath(dataDir);
+  if (!existsSync2(runtimePath)) return null;
+  try {
+    const info = JSON.parse(readFileSync2(runtimePath, "utf8"));
+    return info.httpUrl ?? null;
+  } catch {
+    return null;
+  }
+}
+function runShellHandler(command, stdinJson, env, cwd) {
+  return new Promise((resolve) => {
+    const child = spawn("/bin/sh", ["-c", command], {
+      cwd: cwd && existsSync2(cwd) ? cwd : process.cwd(),
+      env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    const finish = (exitCode) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout, stderr, exitCode, timedOut });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+      finish(null);
+    }, HANDLER_TIMEOUT_MS);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdoutBytes += Buffer.byteLength(chunk, "utf8");
+      if (stdoutBytes <= HANDLER_MAX_STDOUT_BYTES) {
+        stdout += chunk;
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < 2e3) stderr += chunk;
+    });
+    child.on("error", (err) => {
+      stderr += err.message;
+      finish(-1);
+    });
+    child.on("close", (code) => finish(code));
+    child.stdin.on("error", () => {
+    });
+    child.stdin.end(stdinJson, "utf8");
+  });
+}
+function parseHandlerStdout(stdout, defaultPriority) {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return { drop: true, priority: defaultPriority };
+  }
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed.drop === true || parsed.skip === true) {
+        return { drop: true, priority: defaultPriority };
+      }
+      if (typeof parsed.message === "string") {
+        const msg = parsed.message.trim();
+        if (!msg) return { drop: true, priority: defaultPriority };
+        const priority = parsed.priority === "urgent" ? "urgent" : parsed.priority === "normal" ? "normal" : defaultPriority;
+        return { drop: false, message: msg, priority };
+      }
+    } catch {
+    }
+  }
+  return { drop: false, message: trimmed, priority: defaultPriority };
+}
+function clipMessage(text) {
+  return text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS)}
+\u2026(truncated)` : text;
+}
+async function processDeliveries(deliveries, options) {
+  const { store, readResource } = options;
+  const ingressUrl = options.ingressUrl ?? readRuntimeUrl(store.dataDir);
+  const items = [];
+  const errors = [];
+  let skipped = 0;
+  for (const delivery of deliveries) {
+    const sub = store.getSubscription(delivery.subscriptionId);
+    const handlerCommand = sub?.handlerCommand?.trim() || "";
+    if (handlerCommand) {
+      const session = store.getSession(delivery.sessionId);
+      const workspace = session?.workspacePath || process.cwd();
+      const inputPayload = {
+        deliveryId: delivery.deliveryId,
+        eventId: delivery.eventId,
+        topic: delivery.topic,
+        source: delivery.source,
+        priority: delivery.priority,
+        scope: delivery.scope,
+        sessionId: delivery.sessionId,
+        rootSessionId: sub?.rootSessionId ?? session?.rootSessionId ?? delivery.sessionId,
+        subscriptionId: delivery.subscriptionId,
+        coalescedCount: delivery.coalescedCount ?? 1,
+        createdAt: delivery.createdAt,
+        payload: delivery.payload,
+        ingressUrl
+      };
+      const env = {
+        ...process.env,
+        MCP_PULSE_DATA_DIR: store.dataDir,
+        MCP_PULSE_SESSION_ID: delivery.sessionId,
+        MCP_PULSE_ROOT_SESSION_ID: sub?.rootSessionId ?? session?.rootSessionId ?? delivery.sessionId,
+        MCP_PULSE_WORKSPACE: workspace,
+        ...ingressUrl ? { MCP_PULSE_INGRESS_URL: ingressUrl } : {}
+      };
+      const res = await runShellHandler(
+        handlerCommand,
+        `${JSON.stringify(inputPayload)}
+`,
+        env,
+        workspace
+      );
+      if (res.timedOut) {
+        const msg = `handler timed out (${HANDLER_TIMEOUT_MS}ms) for sub ${delivery.subscriptionId}`;
+        process.stderr.write(`[mcp-pulse handler] ${msg}
+`);
+        errors.push(msg);
+        skipped += 1;
+        continue;
+      }
+      if (res.exitCode !== 0) {
+        const detail = res.stderr.trim() || `exit ${res.exitCode}`;
+        const msg = `handler failed for sub ${delivery.subscriptionId}: ${detail}`;
+        process.stderr.write(`[mcp-pulse handler] ${msg}
+`);
+        errors.push(msg);
+        skipped += 1;
+        continue;
+      }
+      const parsed = parseHandlerStdout(res.stdout, delivery.priority);
+      if (parsed.drop || !parsed.message) {
+        skipped += 1;
+        continue;
+      }
+      items.push({
+        deliveryId: delivery.deliveryId,
+        eventId: delivery.eventId,
+        topic: delivery.topic,
+        priority: parsed.priority,
+        message: clipMessage(parsed.message),
+        usedHandler: true
+      });
+      continue;
+    }
+    if (isBareResourceUpdate(delivery)) {
+      const upstream = String(delivery.payload.upstream);
+      const uri = String(delivery.payload.uri);
+      if (!readResource) {
+        skipped += 1;
+        continue;
+      }
+      try {
+        const contents = await readResource(upstream, uri);
+        if (!contents) {
+          errors.push(`skipped bare resource update (${upstream} ${uri}): reader unavailable`);
+          skipped += 1;
+          continue;
+        }
+        const inspected = inspectResourceContents(contents);
+        if (inspected.empty) {
+          skipped += 1;
+          continue;
+        }
+        items.push({
+          deliveryId: delivery.deliveryId,
+          eventId: delivery.eventId,
+          topic: delivery.topic,
+          priority: delivery.priority,
+          message: formatDeliveryMessage(delivery, {
+            text: inspected.text,
+            mimeType: inspected.mimeType,
+            bytes: inspected.bytes
+          }),
+          usedHandler: false
+        });
+      } catch (err) {
+        const msg = `skipped bare update (${uri}): ${err instanceof Error ? err.message : String(err)}`;
+        process.stderr.write(`[mcp-pulse] ${msg}
+`);
+        errors.push(msg);
+        skipped += 1;
+      }
+      continue;
+    }
+    items.push({
+      deliveryId: delivery.deliveryId,
+      eventId: delivery.eventId,
+      topic: delivery.topic,
+      priority: delivery.priority,
+      message: formatDeliveryMessage(delivery),
+      usedHandler: false
+    });
+  }
+  return { items, skipped, errors };
 }
 
 // src/ingress.ts
@@ -29468,6 +29718,7 @@ var PulseStore = class {
         min_priority TEXT NOT NULL DEFAULT 'normal',
         coalesce INTEGER NOT NULL DEFAULT 0,
         once INTEGER NOT NULL DEFAULT 0,
+        handler_command TEXT,
         max_batch INTEGER NOT NULL DEFAULT 8,
         enabled INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL,
@@ -29547,6 +29798,9 @@ var PulseStore = class {
       this.db.exec(
         `ALTER TABLE subscriptions ADD COLUMN once INTEGER NOT NULL DEFAULT 0;`
       );
+    }
+    if (!subCols.has("handler_command")) {
+      this.db.exec(`ALTER TABLE subscriptions ADD COLUMN handler_command TEXT;`);
     }
     const watchCols = new Set(
       this.db.prepare(`PRAGMA table_info(watched_resources)`).all().map((c) => c.name)
@@ -29641,29 +29895,42 @@ var PulseStore = class {
     const minPriority = input.minPriority === "urgent" ? "urgent" : "normal";
     const coalesce = input.coalesce ? 1 : 0;
     const once = input.once ? 1 : 0;
+    const handlerCommand = input.handlerCommand === void 0 ? void 0 : input.handlerCommand?.trim() || null;
     const maxBatch = Math.max(1, Math.min(50, input.maxBatch ?? 8));
     this.upsertSession({ sessionId: input.sessionId, rootSessionId });
     const existing = this.db.prepare(
-      `SELECT id FROM subscriptions
+      `SELECT id, handler_command FROM subscriptions
          WHERE session_id = ? AND topic_pattern = ?
            AND COALESCE(source_filter, '') = COALESCE(?, '')
            AND scope_filter = ?`
     ).get(input.sessionId, input.topicPattern.trim(), sourceFilter, scopeFilter);
     const id = existing?.id ?? `sub_${randomUUID().slice(0, 8)}`;
+    const nextHandler = handlerCommand !== void 0 ? handlerCommand : existing?.handler_command ?? null;
     if (existing) {
       this.db.prepare(
         `UPDATE subscriptions
            SET root_session_id = ?, delivery_mode = ?, min_priority = ?,
-               coalesce = ?, once = ?, max_batch = ?, enabled = 1, updated_at = ?
+               coalesce = ?, once = ?, handler_command = ?, max_batch = ?,
+               enabled = 1, updated_at = ?
            WHERE id = ?`
-      ).run(rootSessionId, deliveryMode, minPriority, coalesce, once, maxBatch, now, id);
+      ).run(
+        rootSessionId,
+        deliveryMode,
+        minPriority,
+        coalesce,
+        once,
+        nextHandler,
+        maxBatch,
+        now,
+        id
+      );
     } else {
       this.db.prepare(
         `INSERT INTO subscriptions (
              id, session_id, root_session_id, topic_pattern, source_filter,
-             scope_filter, delivery_mode, min_priority, coalesce, once, max_batch,
-             enabled, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+             scope_filter, delivery_mode, min_priority, coalesce, once,
+             handler_command, max_batch, enabled, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
       ).run(
         id,
         input.sessionId,
@@ -29675,6 +29942,7 @@ var PulseStore = class {
         minPriority,
         coalesce,
         once,
+        nextHandler,
         maxBatch,
         now,
         now
@@ -29688,6 +29956,10 @@ var PulseStore = class {
   }
   setSubscriptionEnabled(id, enabled) {
     this.db.prepare(`UPDATE subscriptions SET enabled = ?, updated_at = ? WHERE id = ?`).run(enabled ? 1 : 0, Date.now(), id);
+    return this.getSubscription(id);
+  }
+  setSubscriptionHandler(id, handlerCommand) {
+    this.db.prepare(`UPDATE subscriptions SET handler_command = ?, updated_at = ? WHERE id = ?`).run(handlerCommand?.trim() || null, Date.now(), id);
     return this.getSubscription(id);
   }
   unsubscribe(id, sessionId) {
@@ -29731,6 +30003,7 @@ var PulseStore = class {
       minPriority: row.min_priority === "urgent" ? "urgent" : "normal",
       coalesce: Number(row.coalesce ?? 0) === 1,
       once: Number(row.once ?? 0) === 1,
+      handlerCommand: row.handler_command ? String(row.handler_command) : null,
       maxBatch: Number(row.max_batch ?? 8),
       enabled: Number(row.enabled) === 1,
       createdAt: Number(row.created_at),
@@ -33825,6 +34098,7 @@ async function createPulseServer() {
         minPriority: external_exports.enum(["normal", "urgent"]).optional().describe("Set 'urgent' to drop normal-priority events before queueing."),
         coalesce: external_exports.boolean().optional().describe("Fold pending bursts with the same (topic, source) into the latest event with [xN] count on delivery."),
         once: external_exports.boolean().optional().describe("Auto-disable this subscription atomically on the first matching event."),
+        handlerCommand: external_exports.string().optional().describe('Optional shell command executed per delivery (event JSON on stdin; stdout becomes the message; empty stdout or {"drop":true} drops the event). Env provides MCP_PULSE_INGRESS_URL for POST /resource/read.'),
         maxBatch: external_exports.number().int().min(1).max(50).optional().describe("Max events per injection batch."),
         sessionId: external_exports.string().optional().describe("Optional fallback session ID when hooks are inactive."),
         ...hiddenContextSchema
@@ -33844,6 +34118,7 @@ async function createPulseServer() {
           minPriority: args.minPriority,
           coalesce: args.coalesce,
           once: args.once,
+          handlerCommand: args.handlerCommand,
           maxBatch: args.maxBatch
         });
         const flags = [
@@ -33851,7 +34126,8 @@ async function createPulseServer() {
           `scope=${sub.scopeFilter}`,
           sub.minPriority === "urgent" ? "minPriority=urgent" : "",
           sub.coalesce ? "coalesce=true" : "",
-          sub.once ? "once=true" : ""
+          sub.once ? "once=true" : "",
+          sub.handlerCommand ? `handler=${sub.handlerCommand}` : ""
         ].filter(Boolean).join(", ");
         return ok(
           `Subscribed ${sub.id} for session ${sub.sessionId} (root=${sub.rootSessionId}) to "${sub.topicPattern}" [${flags}].`,
@@ -33918,7 +34194,8 @@ async function createPulseServer() {
           const extra = [
             s.minPriority === "urgent" ? "urgent-only" : "",
             s.coalesce ? "coalesce" : "",
-            s.once ? "once" : ""
+            s.once ? "once" : "",
+            s.handlerCommand ? `handler="${s.handlerCommand}"` : ""
           ].filter(Boolean).join(",");
           return `- ${s.id}: topic="${s.topicPattern}" mode=${s.deliveryMode}${extra ? ` [${extra}]` : ""} enabled=${s.enabled} session=${s.sessionId}`;
         }) : ["(no subscriptions)"];
@@ -34001,7 +34278,30 @@ async function createPulseServer() {
           limit: args.limit ?? 15,
           peekOnly: !drain
         });
-        const text = deliveries.length ? deliveries.map((d) => formatDeliveryMessage(d)).join("\n\n") : `No pending events for session ${ctx.sessionId}.`;
+        if (deliveries.length === 0) {
+          return ok(`No pending events for session ${ctx.sessionId}.`, {
+            sessionId: ctx.sessionId,
+            drained: drain,
+            deliveries
+          });
+        }
+        if (drain) {
+          const processed = await processDeliveries(deliveries, {
+            store,
+            ingressUrl: ingress.getInfo().httpUrl,
+            readResource: async (u, uri) => (await upstreams.readResource(u, uri)).contents ?? []
+          });
+          const text2 = processed.items.length ? processed.items.map((i) => i.message).join("\n\n") : `No actionable events after handler filtering (${processed.skipped} skipped).`;
+          return ok(text2, {
+            sessionId: ctx.sessionId,
+            drained: drain,
+            deliveries,
+            items: processed.items,
+            skipped: processed.skipped,
+            errors: processed.errors
+          });
+        }
+        const text = deliveries.map((d) => formatDeliveryMessage(d)).join("\n\n");
         return ok(text, { sessionId: ctx.sessionId, drained: drain, deliveries });
       } catch (err) {
         return fail(`pulse_poll_events failed: ${errMsg(err)}`);
@@ -34049,13 +34349,24 @@ async function createPulseServer() {
             topicPattern: pattern || void 0
           });
           if (matched.length > 0) {
-            const text = matched.map((d) => formatDeliveryMessage(d)).join("\n\n");
-            return ok(`Received ${matched.length} event(s):
-${text}`, {
-              timedOut: false,
-              sessionId: ctx.sessionId,
-              deliveries: matched
+            const processed = await processDeliveries(matched, {
+              store,
+              ingressUrl: ingress.getInfo().httpUrl,
+              readResource: async (u, uri) => (await upstreams.readResource(u, uri)).contents ?? []
             });
+            if (processed.items.length > 0) {
+              const text = processed.items.map((i) => i.message).join("\n\n");
+              return ok(`Received ${processed.items.length} event(s):
+
+${text}`, {
+                timedOut: false,
+                sessionId: ctx.sessionId,
+                deliveries: matched,
+                items: processed.items,
+                skipped: processed.skipped,
+                errors: processed.errors
+              });
+            }
           }
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
@@ -34352,7 +34663,20 @@ ${text}`, {
           channel: "app_wake",
           limit: args.limit ?? 5
         });
-        return ok(`claimed ${claimed.length}`, { claimed });
+        if (claimed.length === 0) {
+          return ok("claimed 0", { claimed, items: [], skipped: 0, errors: [] });
+        }
+        const processed = await processDeliveries(claimed, {
+          store,
+          ingressUrl: ingress.getInfo().httpUrl,
+          readResource: async (u, uri) => (await upstreams.readResource(u, uri)).contents ?? []
+        });
+        return ok(`claimed ${claimed.length}, rendered ${processed.items.length}`, {
+          claimed,
+          items: processed.items,
+          skipped: processed.skipped,
+          errors: processed.errors
+        });
       } catch (err) {
         return fail(`app_claim_wake_events failed: ${errMsg(err)}`);
       }
@@ -34385,7 +34709,7 @@ ${text}`, {
       title: "App-only: manage subscriptions",
       description: "App-only: create, toggle, or delete a subscription from the UI.",
       inputSchema: {
-        action: external_exports.enum(["create", "toggle", "delete"]),
+        action: external_exports.enum(["create", "toggle", "delete", "set_handler"]),
         id: external_exports.string().optional(),
         sessionId: external_exports.string().optional(),
         rootSessionId: external_exports.string().optional(),
@@ -34396,6 +34720,7 @@ ${text}`, {
         minPriority: external_exports.enum(["normal", "urgent"]).optional(),
         coalesce: external_exports.boolean().optional(),
         once: external_exports.boolean().optional(),
+        handlerCommand: external_exports.string().nullable().optional(),
         enabled: external_exports.boolean().optional()
       },
       _meta: APP_ONLY_META
@@ -34415,9 +34740,15 @@ ${text}`, {
             deliveryMode: args.deliveryMode,
             minPriority: args.minPriority,
             coalesce: args.coalesce,
-            once: args.once
+            once: args.once,
+            handlerCommand: args.handlerCommand
           });
           return ok(`created ${sub.id}`, { subscription: sub });
+        }
+        if (args.action === "set_handler") {
+          if (!args.id) return fail("id is required");
+          const sub = store.setSubscriptionHandler(args.id, args.handlerCommand ?? null);
+          return ok(`updated handler for ${args.id}`, { subscription: sub });
         }
         if (args.action === "toggle") {
           if (!args.id) return fail("id is required");

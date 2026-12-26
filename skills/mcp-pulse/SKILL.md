@@ -34,7 +34,15 @@ legacy SSE) over the same `mcp_config.json` paths that Antigravity uses.
 
 ## Core Tools
 
-- `pulse_subscribe` (supports `minPriority: "urgent"`, `coalesce: true`, `once: true`) / `pulse_unsubscribe` / `pulse_list_subscriptions`
+- `pulse_subscribe` (supports `minPriority: "urgent"`, `coalesce: true`, `once: true`, `handlerCommand`) / `pulse_unsubscribe` / `pulse_list_subscriptions`
+
+## Custom Event Handler Hooks (`handlerCommand`)
+
+For upstreams that need custom extraction, cursor tracking (`after=<cursor>`), or filtering (e.g., reading only new inbox posts), attach a `handlerCommand` to `pulse_subscribe`:
+
+- **stdin**: JSON `{ deliveryId, eventId, topic, source, priority, scope, sessionId, rootSessionId, subscriptionId, coalescedCount, createdAt, payload, ingressUrl }`
+- **env**: `MCP_PULSE_INGRESS_URL` (call `POST $MCP_PULSE_INGRESS_URL/resource/read` with `{"upstream","uri"}`), `MCP_PULSE_DATA_DIR`, `MCP_PULSE_SESSION_ID`, `MCP_PULSE_ROOT_SESSION_ID`, `MCP_PULSE_WORKSPACE`
+- **stdout**: empty or `{"drop":true}` drops the event; `{"message":"...","priority?":"urgent"|"normal"}` or plain text becomes the exact message delivered across Auto-Wake, Hooks, and CLI poll/wait.
 - `pulse_publish` / `pulse_poll_events` / `pulse_wait_event`
 - `pulse_upstreams` / `pulse_upstream_connect` / `pulse_upstream_disconnect`
 - `pulse_prompts_list` / `pulse_prompt_get`
