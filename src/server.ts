@@ -768,12 +768,13 @@ export async function createPulseServer() {
     {
       title: "Watch upstream MCP resource for changes",
       description:
-        "Subscribe to and/or periodically diff an upstream MCP resource URI, emitting 'upstream.<name>.resource.updated' / 'upstream.<name>.resource.changed' events when updated.",
+        "Subscribe to and/or periodically diff an upstream MCP resource URI, emitting 'upstream.<name>.resource.updated' / 'upstream.<name>.resource.changed' events when updated. Defaults to URI-only notifications for cross-client privacy compatibility; pass includeContent=true to fetch and embed the resource value directly in the event payload.",
       inputSchema: {
         upstream: z.string(),
         uri: z.string(),
         mode: z.enum(["auto", "subscribe", "poll"]).optional(),
         intervalSec: z.number().int().min(3).max(3600).optional(),
+        includeContent: z.boolean().optional().describe("When true, fetch and attach the resource value on update notifications and suppress unchanged/empty updates. Defaults to false for cursor-only compatibility (e.g. codex-pulse / onlyne)."),
         ...hiddenContextSchema,
       },
       annotations: { readOnlyHint: false, openWorldHint: true },
@@ -783,7 +784,7 @@ export async function createPulseServer() {
         resolveCallContext(args);
         const watch = await upstreams.watchResource(args);
         return ok(
-          `Watching ${watch.upstream} -> ${watch.uri} (mode=${watch.mode}, interval=${watch.intervalSec}s).`,
+          `Watching ${watch.upstream} -> ${watch.uri} (mode=${watch.mode}, interval=${watch.intervalSec}s, includeContent=${watch.includeContent}).`,
           { watch },
         );
       } catch (err) {
@@ -1085,9 +1086,11 @@ export async function createPulseServer() {
       description: "App-only: list/get prompts or list/read/watch resources from an upstream for preview and context attachment.",
       inputSchema: {
         upstream: z.string(),
-        action: z.enum(["prompts", "get_prompt", "resources", "read_resource", "watch_resource"]),
+        action: z.enum(["prompts", "get_prompt", "resources", "read_resource", "watch_resource", "set_watch_include_content"]),
         name: z.string().optional(),
         uri: z.string().optional(),
+        watchId: z.string().optional(),
+        includeContent: z.boolean().optional(),
         arguments: z.record(z.string(), z.string()).optional(),
         intervalSec: z.number().int().min(3).max(3600).optional(),
       },
@@ -1095,6 +1098,15 @@ export async function createPulseServer() {
     },
     async (args) => {
       try {
+        if (args.action === "set_watch_include_content") {
+          if (!args.watchId) return fail("watchId is required");
+          const watch = store.setWatchedResourceIncludeContent(
+            args.watchId,
+            Boolean(args.includeContent),
+          );
+          if (!watch) return fail(`watch not found: ${args.watchId}`);
+          return ok(`includeContent=${watch.includeContent}`, { watch });
+        }
         if (args.action === "prompts") {
           const prompts = await upstreams.listPrompts(args.upstream);
           return ok(`${prompts.length} prompts`, { prompts });
@@ -1118,6 +1130,7 @@ export async function createPulseServer() {
           upstream: args.upstream,
           uri: args.uri,
           intervalSec: args.intervalSec ?? 15,
+          includeContent: args.includeContent,
         });
         return ok(`watching ${args.uri}`, { watch });
       } catch (err) {

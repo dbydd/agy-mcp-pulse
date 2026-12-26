@@ -29424,6 +29424,7 @@ var PulseStore = class {
         uri TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'auto',
         interval_sec INTEGER NOT NULL DEFAULT 15,
+        include_content INTEGER NOT NULL DEFAULT 0,
         last_hash TEXT,
         last_checked_at INTEGER,
         enabled INTEGER NOT NULL DEFAULT 1,
@@ -29446,6 +29447,14 @@ var PulseStore = class {
     if (!subCols.has("once")) {
       this.db.exec(
         `ALTER TABLE subscriptions ADD COLUMN once INTEGER NOT NULL DEFAULT 0;`
+      );
+    }
+    const watchCols = new Set(
+      this.db.prepare(`PRAGMA table_info(watched_resources)`).all().map((c) => c.name)
+    );
+    if (!watchCols.has("include_content")) {
+      this.db.exec(
+        `ALTER TABLE watched_resources ADD COLUMN include_content INTEGER NOT NULL DEFAULT 0;`
       );
     }
   }
@@ -29949,20 +29958,31 @@ var PulseStore = class {
     return out;
   }
   upsertWatchedResource(input) {
-    const id = `watch_${randomUUID().slice(0, 8)}`;
+    const existing = this.getWatchedResource(input.upstream, input.uri);
+    const id = existing?.id ?? `watch_${randomUUID().slice(0, 8)}`;
     const mode = input.mode ?? "auto";
     const intervalSec = Math.max(3, Math.min(3600, input.intervalSec ?? 15));
+    const includeContent = input.includeContent === void 0 ? existing?.includeContent ? 1 : 0 : input.includeContent ? 1 : 0;
     const enabled = input.enabled ?? true ? 1 : 0;
     this.db.prepare(
-      `INSERT INTO watched_resources (id, upstream, uri, mode, interval_sec, enabled)
-         VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO watched_resources (id, upstream, uri, mode, interval_sec, include_content, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(upstream, uri) DO UPDATE SET
            mode = excluded.mode,
            interval_sec = excluded.interval_sec,
+           include_content = excluded.include_content,
            enabled = excluded.enabled`
-    ).run(id, input.upstream, input.uri, mode, intervalSec, enabled);
-    const row = this.db.prepare(`SELECT * FROM watched_resources WHERE upstream = ? AND uri = ?`).get(input.upstream, input.uri);
-    return this.mapWatch(row);
+    ).run(id, input.upstream, input.uri, mode, intervalSec, includeContent, enabled);
+    return this.getWatchedResource(input.upstream, input.uri);
+  }
+  getWatchedResource(upstream, uri) {
+    const row = this.db.prepare(`SELECT * FROM watched_resources WHERE upstream = ? AND uri = ?`).get(upstream, uri);
+    return row ? this.mapWatch(row) : null;
+  }
+  setWatchedResourceIncludeContent(id, includeContent) {
+    this.db.prepare(`UPDATE watched_resources SET include_content = ? WHERE id = ?`).run(includeContent ? 1 : 0, id);
+    const row = this.db.prepare(`SELECT * FROM watched_resources WHERE id = ?`).get(id);
+    return row ? this.mapWatch(row) : null;
   }
   updateWatchedResourceHash(id, hash) {
     this.db.prepare(`UPDATE watched_resources SET last_hash = ?, last_checked_at = ? WHERE id = ?`).run(hash, Date.now(), id);
@@ -29983,6 +30003,7 @@ var PulseStore = class {
       uri: String(row.uri),
       mode,
       intervalSec: Number(row.interval_sec ?? 15),
+      includeContent: Number(row.include_content ?? 0) === 1,
       lastHash: row.last_hash ? String(row.last_hash) : null,
       lastCheckedAt: row.last_checked_at ? Number(row.last_checked_at) : null,
       enabled: Number(row.enabled) === 1
@@ -32962,10 +32983,13 @@ function isAuthError(msg) {
   const lower = msg.toLowerCase();
   return lower.includes("401") || lower.includes("unauthorized") || lower.includes("forbidden") || lower.includes("403") || lower.includes("oauth");
 }
-function hashResourceResult(res) {
+var MAX_PREVIEW_CHARS = 2e3;
+var MAX_JSON_VALUE_CHARS = 4e3;
+var RESOURCE_READ_TIMEOUT_MS = 5e3;
+function inspectResourceResult(res) {
   const h = createHash("sha256");
   let totalBytes = 0;
-  let preview = "";
+  let firstText;
   let mimeType;
   for (const item of res.contents) {
     h.update(item.uri);
@@ -32974,26 +32998,44 @@ function hashResourceResult(res) {
       h.update("text:");
       h.update(item.text);
       totalBytes += Buffer.byteLength(item.text, "utf8");
-      if (!preview) preview = item.text.slice(0, 400);
+      if (firstText === void 0) firstText = item.text;
     } else if (typeof item.blob === "string") {
       h.update("blob:");
       h.update(item.blob);
       totalBytes += Math.floor(item.blob.length * 3 / 4);
-      if (!preview) preview = `[binary blob ${totalBytes} bytes]`;
+      if (firstText === void 0) firstText = `[binary blob ${totalBytes} bytes]`;
     }
   }
-  return {
-    hash: h.digest("hex"),
-    bytes: totalBytes,
-    preview,
-    mimeType
-  };
+  const hash = h.digest("hex");
+  const rawText = firstText ?? "";
+  let value;
+  let empty = res.contents.length === 0 || rawText.trim().length === 0;
+  let truncated = rawText.length > MAX_PREVIEW_CHARS;
+  const preview = truncated ? rawText.slice(0, MAX_PREVIEW_CHARS) : rawText;
+  if (!empty && (rawText.trimStart().startsWith("{") || rawText.trimStart().startsWith("["))) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (Array.isArray(parsed) && parsed.length === 0) {
+        empty = true;
+      } else if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.items) && parsed.items.length === 0) {
+        empty = true;
+      }
+      const serialized = JSON.stringify(parsed);
+      if (serialized.length <= MAX_JSON_VALUE_CHARS) {
+        value = parsed;
+        truncated = false;
+      }
+    } catch {
+    }
+  }
+  return { hash, bytes: totalBytes, preview, value, mimeType, truncated, empty };
 }
 var UpstreamManager = class {
   store;
   workspacePath;
   connections = /* @__PURE__ */ new Map();
   connecting = /* @__PURE__ */ new Map();
+  resourceUpdateChains = /* @__PURE__ */ new Map();
   watchTimer = null;
   watchRunning = false;
   constructor(store, initialWorkspacePath) {
@@ -33077,13 +33119,27 @@ var UpstreamManager = class {
       }
     );
     client.setNotificationHandler(ResourceUpdatedNotificationSchema, (n) => {
-      this.store.publishEvent({
-        topic: `upstream.${name}.resource.updated`,
-        source: `upstream:${name}`,
-        priority: "normal",
-        scope: "global",
-        payload: { upstream: name, uri: n.params.uri },
-        dedupeKey: `res-upd:${name}:${n.params.uri}`
+      const uri = n.params.uri;
+      const watch = this.store.getWatchedResource(name, uri);
+      if (!watch?.includeContent) {
+        this.store.publishEvent({
+          topic: `upstream.${name}.resource.updated`,
+          source: `upstream:${name}`,
+          priority: "normal",
+          scope: "global",
+          payload: { upstream: name, uri },
+          dedupeKey: `res-upd:${name}:${uri}`
+        });
+        return;
+      }
+      const key = `${name}\0${uri}`;
+      const prev = this.resourceUpdateChains.get(key) ?? Promise.resolve();
+      const next = prev.catch(() => void 0).then(() => this.publishEnrichedResourceUpdate(name, client, uri));
+      this.resourceUpdateChains.set(key, next);
+      void next.finally(() => {
+        if (this.resourceUpdateChains.get(key) === next) {
+          this.resourceUpdateChains.delete(key);
+        }
       });
     });
     client.setNotificationHandler(ResourceListChangedNotificationSchema, () => {
@@ -33373,6 +33429,54 @@ var UpstreamManager = class {
     const client = await this.ensureClient(upstreamName);
     return await client.callTool({ name: toolName, arguments: args ?? {} });
   }
+  async publishEnrichedResourceUpdate(name, client, uri) {
+    try {
+      const res = await client.readResource({ uri }, { timeout: RESOURCE_READ_TIMEOUT_MS });
+      const info = inspectResourceResult(res);
+      const watch = this.store.getWatchedResource(name, uri);
+      const unchanged = Boolean(watch && watch.lastHash !== null && watch.lastHash === info.hash);
+      if (watch) {
+        this.store.updateWatchedResourceHash(watch.id, info.hash);
+      }
+      if (unchanged || info.empty) {
+        return;
+      }
+      const payload = {
+        upstream: name,
+        uri,
+        mimeType: info.mimeType ?? null,
+        bytes: info.bytes,
+        hash: info.hash
+      };
+      if (info.value !== void 0) {
+        payload.value = info.value;
+      } else {
+        payload.preview = info.preview;
+      }
+      if (info.truncated) {
+        payload.truncated = true;
+      }
+      this.store.publishEvent({
+        topic: `upstream.${name}.resource.updated`,
+        source: `upstream:${name}`,
+        priority: "normal",
+        scope: "global",
+        payload,
+        dedupeKey: `res-upd:${name}:${uri}:${info.hash}`
+      });
+    } catch (err) {
+      const msg = errMessage(err);
+      process.stderr.write(`[mcp-pulse] resource read failed (${name} ${uri}): ${msg}
+`);
+      this.store.publishEvent({
+        topic: `upstream.${name}.resource.read_error`,
+        source: `upstream:${name}`,
+        priority: "normal",
+        scope: "global",
+        payload: { upstream: name, uri, readError: msg }
+      });
+    }
+  }
   async watchResource(input) {
     const client = await this.ensureClient(input.upstream);
     const watch = this.store.upsertWatchedResource({
@@ -33380,6 +33484,7 @@ var UpstreamManager = class {
       uri: input.uri,
       mode: input.mode ?? "auto",
       intervalSec: input.intervalSec ?? 15,
+      includeContent: input.includeContent,
       enabled: true
     });
     if ((watch.mode === "auto" || watch.mode === "subscribe") && client.getServerCapabilities()?.resources?.subscribe) {
@@ -33387,7 +33492,7 @@ var UpstreamManager = class {
     }
     try {
       const snapshot = await client.readResource({ uri: watch.uri });
-      const hashed = hashResourceResult(snapshot);
+      const hashed = inspectResourceResult(snapshot);
       this.store.updateWatchedResourceHash(watch.id, hashed.hash);
     } catch {
     }
@@ -33411,22 +33516,26 @@ var UpstreamManager = class {
         if (watch.lastCheckedAt && now - watch.lastCheckedAt < dueMs) continue;
         try {
           const res = await active.client.readResource({ uri: watch.uri });
-          const { hash, bytes, preview, mimeType } = hashResourceResult(res);
-          const changed = watch.lastHash !== null && watch.lastHash !== hash;
-          this.store.updateWatchedResourceHash(watch.id, hash);
-          if (changed) {
+          const info = inspectResourceResult(res);
+          const changed = watch.lastHash !== null && watch.lastHash !== info.hash;
+          this.store.updateWatchedResourceHash(watch.id, info.hash);
+          if (changed && !info.empty) {
+            const payload = {
+              upstream: watch.upstream,
+              uri: watch.uri,
+              mimeType: info.mimeType ?? null,
+              bytes: info.bytes,
+              hash: info.hash
+            };
+            if (info.value !== void 0) payload.value = info.value;
+            else payload.preview = info.preview;
+            if (info.truncated) payload.truncated = true;
             this.store.publishEvent({
               topic: `upstream.${watch.upstream}.resource.changed`,
               source: `upstream:${watch.upstream}`,
               scope: "global",
-              payload: {
-                upstream: watch.upstream,
-                uri: watch.uri,
-                mimeType: mimeType ?? null,
-                bytes,
-                preview
-              },
-              dedupeKey: `poll:${watch.upstream}:${watch.uri}:${hash}`
+              payload,
+              dedupeKey: `poll:${watch.upstream}:${watch.uri}:${info.hash}`
             });
           }
         } catch {
@@ -34051,12 +34160,13 @@ ${text}`, {
     "pulse_resource_watch",
     {
       title: "Watch upstream MCP resource for changes",
-      description: "Subscribe to and/or periodically diff an upstream MCP resource URI, emitting 'upstream.<name>.resource.updated' / 'upstream.<name>.resource.changed' events when updated.",
+      description: "Subscribe to and/or periodically diff an upstream MCP resource URI, emitting 'upstream.<name>.resource.updated' / 'upstream.<name>.resource.changed' events when updated. Defaults to URI-only notifications for cross-client privacy compatibility; pass includeContent=true to fetch and embed the resource value directly in the event payload.",
       inputSchema: {
         upstream: external_exports.string(),
         uri: external_exports.string(),
         mode: external_exports.enum(["auto", "subscribe", "poll"]).optional(),
         intervalSec: external_exports.number().int().min(3).max(3600).optional(),
+        includeContent: external_exports.boolean().optional().describe("When true, fetch and attach the resource value on update notifications and suppress unchanged/empty updates. Defaults to false for cursor-only compatibility (e.g. codex-pulse / onlyne)."),
         ...hiddenContextSchema
       },
       annotations: { readOnlyHint: false, openWorldHint: true }
@@ -34066,7 +34176,7 @@ ${text}`, {
         resolveCallContext(args);
         const watch = await upstreams.watchResource(args);
         return ok(
-          `Watching ${watch.upstream} -> ${watch.uri} (mode=${watch.mode}, interval=${watch.intervalSec}s).`,
+          `Watching ${watch.upstream} -> ${watch.uri} (mode=${watch.mode}, interval=${watch.intervalSec}s, includeContent=${watch.includeContent}).`,
           { watch }
         );
       } catch (err) {
@@ -34350,9 +34460,11 @@ ${text}`, {
       description: "App-only: list/get prompts or list/read/watch resources from an upstream for preview and context attachment.",
       inputSchema: {
         upstream: external_exports.string(),
-        action: external_exports.enum(["prompts", "get_prompt", "resources", "read_resource", "watch_resource"]),
+        action: external_exports.enum(["prompts", "get_prompt", "resources", "read_resource", "watch_resource", "set_watch_include_content"]),
         name: external_exports.string().optional(),
         uri: external_exports.string().optional(),
+        watchId: external_exports.string().optional(),
+        includeContent: external_exports.boolean().optional(),
         arguments: external_exports.record(external_exports.string(), external_exports.string()).optional(),
         intervalSec: external_exports.number().int().min(3).max(3600).optional()
       },
@@ -34360,6 +34472,15 @@ ${text}`, {
     },
     async (args) => {
       try {
+        if (args.action === "set_watch_include_content") {
+          if (!args.watchId) return fail("watchId is required");
+          const watch2 = store.setWatchedResourceIncludeContent(
+            args.watchId,
+            Boolean(args.includeContent)
+          );
+          if (!watch2) return fail(`watch not found: ${args.watchId}`);
+          return ok(`includeContent=${watch2.includeContent}`, { watch: watch2 });
+        }
         if (args.action === "prompts") {
           const prompts = await upstreams.listPrompts(args.upstream);
           return ok(`${prompts.length} prompts`, { prompts });
@@ -34382,7 +34503,8 @@ ${text}`, {
         const watch = await upstreams.watchResource({
           upstream: args.upstream,
           uri: args.uri,
-          intervalSec: args.intervalSec ?? 15
+          intervalSec: args.intervalSec ?? 15,
+          includeContent: args.includeContent
         });
         return ok(`watching ${args.uri}`, { watch });
       } catch (err) {

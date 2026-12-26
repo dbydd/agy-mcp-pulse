@@ -99,7 +99,7 @@ function formatDeliveriesBlock(deliveries: DeliveryView[]): string {
   for (const item of deliveries) {
     const payloadText = JSON.stringify(item.payload);
     const compactPayload =
-      payloadText.length > 1500 ? `${payloadText.slice(0, 1500)}…(truncated)` : payloadText;
+      payloadText.length > 2500 ? `${payloadText.slice(0, 2500)}…(truncated)` : payloadText;
     const tag = item.priority === "urgent" ? "[URGENT] " : "";
     const countTag = item.coalescedCount && item.coalescedCount > 1 ? `[x${item.coalescedCount}] ` : "";
     lines.push(

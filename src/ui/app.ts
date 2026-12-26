@@ -69,6 +69,8 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let statusMessage = "";
 let statusIsError = false;
 let wakeInFlight = false;
+const lastWakeContentByUri = new Map<string, string>();
+const streamResourcePreviews = new Map<number, string>();
 
 // Explorer tab state
 let explorerUpstream = "";
@@ -135,6 +137,65 @@ async function refreshState(checkWake = true): Promise<void> {
   render();
 }
 
+function isBareResourceUpdate(d: DeliveryView): boolean {
+  return (
+    (d.topic.endsWith(".resource.updated") || d.topic.endsWith(".resource.changed")) &&
+    typeof d.payload.upstream === "string" &&
+    typeof d.payload.uri === "string" &&
+    d.payload.value === undefined &&
+    d.payload.preview === undefined
+  );
+}
+
+function inspectReadContents(
+  contents: Array<{ uri?: string; text?: string; mimeType?: string }> | undefined,
+): { text: string; empty: boolean } {
+  const raw = (contents ?? [])
+    .map((c) => (typeof c.text === "string" ? c.text : `[binary ${c.mimeType ?? ""}]`))
+    .join("\n\n")
+    .trim();
+  if (!raw) return { text: "", empty: true };
+  if (raw.startsWith("{") || raw.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed) && parsed.length === 0) return { text: raw, empty: true };
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Array.isArray((parsed as { items?: unknown }).items) &&
+        (parsed as { items: unknown[] }).items.length === 0
+      ) {
+        return { text: raw, empty: true };
+      }
+    } catch {
+      // Plain text starting with `{` or `[`.
+    }
+  }
+  return { text: raw, empty: false };
+}
+
+function formatDeliveryForWake(d: DeliveryView, fetchedText?: string): string {
+  const countTag = d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : "";
+  if (fetchedText !== undefined) {
+    const uri = String(d.payload.uri ?? "");
+    const clipped = fetchedText.length > 2000 ? `${fetchedText.slice(0, 2000)}…(truncated)` : fetchedText;
+    return `- #${d.eventId} [${d.priority}]${countTag} ${d.topic} (${uri}):\n${clipped}`;
+  }
+  if (d.payload.value !== undefined) {
+    const uri = String(d.payload.uri ?? "");
+    const rendered = JSON.stringify(d.payload.value, null, 2);
+    const clipped = rendered.length > 2000 ? `${rendered.slice(0, 2000)}…(truncated)` : rendered;
+    return `- #${d.eventId} [${d.priority}]${countTag} ${d.topic}${uri ? ` (${uri})` : ""}:\n${clipped}`;
+  }
+  if (typeof d.payload.preview === "string") {
+    const uri = String(d.payload.uri ?? "");
+    const clipped = d.payload.preview.length > 2000 ? `${d.payload.preview.slice(0, 2000)}…(truncated)` : d.payload.preview;
+    return `- #${d.eventId} [${d.priority}]${countTag} ${d.topic}${uri ? ` (${uri})` : ""}:\n${clipped}`;
+  }
+  return `- #${d.eventId} [${d.priority}]${countTag} ${d.topic} (${d.source}): ${JSON.stringify(d.payload).slice(0, 2000)}`;
+}
+
 async function maybeAutoWake(): Promise<void> {
   if (!state || !selectedSessionId || wakeInFlight || !canSendMessage()) return;
   const session = state.sessions.find((s) => s.sessionId === selectedSessionId);
@@ -154,18 +215,61 @@ async function maybeAutoWake(): Promise<void> {
     const claimed = claimedRes.claimed ?? [];
     if (claimed.length === 0) return;
 
-    const summaryLines = claimed.map(
-      (d) =>
-        `- #${d.eventId} [${d.priority}]${d.coalescedCount && d.coalescedCount > 1 ? ` [x${d.coalescedCount}]` : ""} ${d.topic} (${d.source}): ${JSON.stringify(d.payload).slice(0, 600)}`,
-    );
-    const text = `[MCP Pulse Auto-Wake] ${claimed.length} new event(s) for session ${selectedSessionId}:\n${summaryLines.join("\n")}`;
+    const summaryLines: string[] = [];
+    let skippedCount = 0;
 
-    await app.sendMessage({
-      role: "user",
-      content: [{ type: "text", text }],
-    });
-    setStatus(`Auto-woke session ${shortId(selectedSessionId)} with ${claimed.length} event(s).`);
-    // Refresh delivery statuses right after wake.
+    for (const d of claimed) {
+      if (isBareResourceUpdate(d)) {
+        const upstream = String(d.payload.upstream);
+        const uri = String(d.payload.uri);
+        const cacheKey = `${upstream}\0${uri}`;
+        try {
+          const readRes = await callAppTool<{
+            contents?: Array<{ uri?: string; text?: string; mimeType?: string }>;
+          }>("app_browse_upstream", {
+            upstream,
+            action: "read_resource",
+            uri,
+          });
+          const inspected = inspectReadContents(readRes.contents);
+          if (inspected.empty) {
+            skippedCount += 1;
+            setStatus(`Skipped empty resource update: ${uri}`);
+            continue;
+          }
+          if (lastWakeContentByUri.get(cacheKey) === inspected.text) {
+            skippedCount += 1;
+            setStatus(`Skipped unchanged resource update: ${uri}`);
+            continue;
+          }
+          lastWakeContentByUri.set(cacheKey, inspected.text);
+          streamResourcePreviews.set(d.deliveryId, inspected.text);
+          summaryLines.push(formatDeliveryForWake(d, inspected.text));
+        } catch (err) {
+          // Never dump a bare `{ upstream, uri }` update into chat context when value fetch fails.
+          skippedCount += 1;
+          setStatus(
+            `Skipped bare update (${uri}): ${err instanceof Error ? err.message : String(err)}`,
+            true,
+          );
+        }
+        continue;
+      }
+      summaryLines.push(formatDeliveryForWake(d));
+    }
+
+    if (summaryLines.length > 0) {
+      const text = `[MCP Pulse Auto-Wake] ${summaryLines.length} new event(s) for session ${selectedSessionId}:\n${summaryLines.join("\n")}`;
+      await app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text }],
+      });
+      setStatus(
+        `Auto-woke session ${shortId(selectedSessionId)} with ${summaryLines.length} event(s)${skippedCount ? ` (${skippedCount} bare/empty skipped)` : ""}.`,
+      );
+    }
+
+    // Refresh delivery statuses right after wake / suppression.
     state = await callAppTool<PulseUiState>("app_get_state", {
       sessionId: selectedSessionId,
       recentLimit: 80,
@@ -239,6 +343,9 @@ function renderStreamTab(s: PulseUiState): string {
           const statusCls =
             d.status === "pending" ? "warn" : d.status === "delivered" ? "info" : "ok";
           const prioBadge = d.priority === "urgent" ? `<span class="mp-pill err">URGENT</span>` : "";
+          const canReadVal =
+            typeof d.payload.upstream === "string" && typeof d.payload.uri === "string";
+          const previewVal = streamResourcePreviews.get(d.deliveryId);
           return `
             <div class="mp-item">
               <div class="mp-between">
@@ -248,10 +355,18 @@ function renderStreamTab(s: PulseUiState): string {
                   ${prioBadge}
                   <span class="mp-pill ${statusCls}">${esc(d.status)}${d.channel ? ` · ${esc(d.channel)}` : ""}</span>
                 </div>
-                <span class="mp-muted">${formatTime(d.createdAt)} · ${esc(shortId(d.sessionId))}</span>
+                <div class="mp-row">
+                  ${
+                    canReadVal
+                      ? `<button class="mp-btn" data-stream-read="${d.deliveryId}" data-stream-up="${esc(d.payload.upstream)}" data-stream-uri="${esc(d.payload.uri)}">Read Value</button>`
+                      : ""
+                  }
+                  <span class="mp-muted">${formatTime(d.createdAt)} · ${esc(shortId(d.sessionId))}</span>
+                </div>
               </div>
               <div class="mp-muted">source=${esc(d.source)} · scope=${esc(d.scope)}</div>
               <pre class="mp-pre">${esc(JSON.stringify(d.payload, null, 2))}</pre>
+              ${previewVal !== undefined ? `<pre class="mp-pre">${esc(previewVal)}</pre>` : ""}
             </div>
           `;
         })
@@ -413,7 +528,36 @@ function renderUpstreamsTab(s: PulseUiState): string {
         .join("")
     : `<div class="mp-item mp-muted">No upstream MCP servers configured in global, workspace, or sources.json.</div>`;
 
-  return `${pathsCard}${addSourceCard}<div class="mp-list">${list}</div>`;
+  const watchedCard = s.watchedResources.length
+    ? `
+      <div class="mp-card">
+        <strong>Watched Resources (${s.watchedResources.length})</strong>
+        <div class="mp-list">
+          ${s.watchedResources
+            .map(
+              (w) => `
+            <div class="mp-item">
+              <div class="mp-between">
+                <div class="mp-row">
+                  <strong>${esc(w.upstream)}</strong>
+                  <span class="mp-mono">${esc(w.uri)}</span>
+                  <span class="mp-pill">${esc(w.mode)}</span>
+                </div>
+                <label class="mp-row mp-muted" title="Off keeps URI-only payloads for codex-pulse/onlyne compatibility. On embeds resource values for hooks/CLI.">
+                  <input type="checkbox" data-watch-content="${esc(w.id)}" data-watch-up="${esc(w.upstream)}" ${w.includeContent ? "checked" : ""} />
+                  Embed value
+                </label>
+              </div>
+            </div>
+          `,
+            )
+            .join("")}
+        </div>
+      </div>
+    `
+    : "";
+
+  return `${pathsCard}${addSourceCard}${watchedCard}<div class="mp-list">${list}</div>`;
 }
 
 function renderExplorerTab(s: PulseUiState): string {
@@ -744,6 +888,47 @@ function bindEvents(): void {
       setStatus(err instanceof Error ? err.message : String(err), true);
       render();
     }
+  });
+
+  root.querySelectorAll<HTMLElement>("[data-stream-read]").forEach((btn) => {
+    btn.onclick = async () => {
+      const deliveryId = Number(btn.dataset.streamRead);
+      const upstream = btn.dataset.streamUp ?? "";
+      const uri = btn.dataset.streamUri ?? "";
+      try {
+        const res = await callAppTool<{
+          contents?: Array<{ uri?: string; text?: string; mimeType?: string }>;
+        }>("app_browse_upstream", {
+          upstream,
+          action: "read_resource",
+          uri,
+        });
+        const inspected = inspectReadContents(res.contents);
+        streamResourcePreviews.set(deliveryId, inspected.text || "(empty resource)");
+        setStatus(`Loaded value for ${uri}.`);
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err), true);
+      }
+      render();
+    };
+  });
+
+  root.querySelectorAll<HTMLInputElement>("[data-watch-content]").forEach((chk) => {
+    chk.onchange = async () => {
+      try {
+        await callAppTool("app_browse_upstream", {
+          upstream: chk.dataset.watchUp ?? "",
+          action: "set_watch_include_content",
+          watchId: chk.dataset.watchContent ?? "",
+          includeContent: chk.checked,
+        });
+        setStatus(`Embed value ${chk.checked ? "enabled" : "disabled"} for watch ${chk.dataset.watchContent}.`);
+        await refreshState(false);
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : String(err), true);
+        render();
+      }
+    };
   });
 
   root.querySelectorAll<HTMLInputElement>("[data-auto-up]").forEach((chk) => {

@@ -171,6 +171,7 @@ export class PulseStore {
         uri TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'auto',
         interval_sec INTEGER NOT NULL DEFAULT 15,
+        include_content INTEGER NOT NULL DEFAULT 0,
         last_hash TEXT,
         last_checked_at INTEGER,
         enabled INTEGER NOT NULL DEFAULT 1,
@@ -199,6 +200,19 @@ export class PulseStore {
     if (!subCols.has("once")) {
       this.db.exec(
         `ALTER TABLE subscriptions ADD COLUMN once INTEGER NOT NULL DEFAULT 0;`,
+      );
+    }
+
+    const watchCols = new Set(
+      (
+        this.db.prepare(`PRAGMA table_info(watched_resources)`).all() as Array<{
+          name: string;
+        }>
+      ).map((c) => c.name),
+    );
+    if (!watchCols.has("include_content")) {
+      this.db.exec(
+        `ALTER TABLE watched_resources ADD COLUMN include_content INTEGER NOT NULL DEFAULT 0;`,
       );
     }
   }
@@ -888,28 +902,53 @@ export class PulseStore {
     uri: string;
     mode?: "auto" | "subscribe" | "poll";
     intervalSec?: number;
+    includeContent?: boolean;
     enabled?: boolean;
   }): WatchedResourceRecord {
-    const id = `watch_${randomUUID().slice(0, 8)}`;
+    const existing = this.getWatchedResource(input.upstream, input.uri);
+    const id = existing?.id ?? `watch_${randomUUID().slice(0, 8)}`;
     const mode = input.mode ?? "auto";
     const intervalSec = Math.max(3, Math.min(3600, input.intervalSec ?? 15));
+    const includeContent =
+      input.includeContent === undefined
+        ? existing?.includeContent
+          ? 1
+          : 0
+        : input.includeContent
+          ? 1
+          : 0;
     const enabled = input.enabled ?? true ? 1 : 0;
 
     this.db
       .prepare(
-        `INSERT INTO watched_resources (id, upstream, uri, mode, interval_sec, enabled)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO watched_resources (id, upstream, uri, mode, interval_sec, include_content, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(upstream, uri) DO UPDATE SET
            mode = excluded.mode,
            interval_sec = excluded.interval_sec,
+           include_content = excluded.include_content,
            enabled = excluded.enabled`,
       )
-      .run(id, input.upstream, input.uri, mode, intervalSec, enabled);
+      .run(id, input.upstream, input.uri, mode, intervalSec, includeContent, enabled);
 
+    return this.getWatchedResource(input.upstream, input.uri)!;
+  }
+
+  getWatchedResource(upstream: string, uri: string): WatchedResourceRecord | null {
     const row = this.db
       .prepare(`SELECT * FROM watched_resources WHERE upstream = ? AND uri = ?`)
-      .get(input.upstream, input.uri) as Record<string, unknown>;
-    return this.mapWatch(row);
+      .get(upstream, uri) as Record<string, unknown> | undefined;
+    return row ? this.mapWatch(row) : null;
+  }
+
+  setWatchedResourceIncludeContent(id: string, includeContent: boolean): WatchedResourceRecord | null {
+    this.db
+      .prepare(`UPDATE watched_resources SET include_content = ? WHERE id = ?`)
+      .run(includeContent ? 1 : 0, id);
+    const row = this.db
+      .prepare(`SELECT * FROM watched_resources WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapWatch(row) : null;
   }
 
   updateWatchedResourceHash(id: string, hash: string): void {
@@ -942,6 +981,7 @@ export class PulseStore {
       uri: String(row.uri),
       mode,
       intervalSec: Number(row.interval_sec ?? 15),
+      includeContent: Number(row.include_content ?? 0) === 1,
       lastHash: row.last_hash ? String(row.last_hash) : null,
       lastCheckedAt: row.last_checked_at ? Number(row.last_checked_at) : null,
       enabled: Number(row.enabled) === 1,

@@ -172,6 +172,7 @@ var PulseStore = class {
         uri TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'auto',
         interval_sec INTEGER NOT NULL DEFAULT 15,
+        include_content INTEGER NOT NULL DEFAULT 0,
         last_hash TEXT,
         last_checked_at INTEGER,
         enabled INTEGER NOT NULL DEFAULT 1,
@@ -194,6 +195,14 @@ var PulseStore = class {
     if (!subCols.has("once")) {
       this.db.exec(
         `ALTER TABLE subscriptions ADD COLUMN once INTEGER NOT NULL DEFAULT 0;`
+      );
+    }
+    const watchCols = new Set(
+      this.db.prepare(`PRAGMA table_info(watched_resources)`).all().map((c) => c.name)
+    );
+    if (!watchCols.has("include_content")) {
+      this.db.exec(
+        `ALTER TABLE watched_resources ADD COLUMN include_content INTEGER NOT NULL DEFAULT 0;`
       );
     }
   }
@@ -697,20 +706,31 @@ var PulseStore = class {
     return out;
   }
   upsertWatchedResource(input) {
-    const id = `watch_${randomUUID().slice(0, 8)}`;
+    const existing = this.getWatchedResource(input.upstream, input.uri);
+    const id = existing?.id ?? `watch_${randomUUID().slice(0, 8)}`;
     const mode = input.mode ?? "auto";
     const intervalSec = Math.max(3, Math.min(3600, input.intervalSec ?? 15));
+    const includeContent = input.includeContent === void 0 ? existing?.includeContent ? 1 : 0 : input.includeContent ? 1 : 0;
     const enabled = input.enabled ?? true ? 1 : 0;
     this.db.prepare(
-      `INSERT INTO watched_resources (id, upstream, uri, mode, interval_sec, enabled)
-         VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO watched_resources (id, upstream, uri, mode, interval_sec, include_content, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(upstream, uri) DO UPDATE SET
            mode = excluded.mode,
            interval_sec = excluded.interval_sec,
+           include_content = excluded.include_content,
            enabled = excluded.enabled`
-    ).run(id, input.upstream, input.uri, mode, intervalSec, enabled);
-    const row = this.db.prepare(`SELECT * FROM watched_resources WHERE upstream = ? AND uri = ?`).get(input.upstream, input.uri);
-    return this.mapWatch(row);
+    ).run(id, input.upstream, input.uri, mode, intervalSec, includeContent, enabled);
+    return this.getWatchedResource(input.upstream, input.uri);
+  }
+  getWatchedResource(upstream, uri) {
+    const row = this.db.prepare(`SELECT * FROM watched_resources WHERE upstream = ? AND uri = ?`).get(upstream, uri);
+    return row ? this.mapWatch(row) : null;
+  }
+  setWatchedResourceIncludeContent(id, includeContent) {
+    this.db.prepare(`UPDATE watched_resources SET include_content = ? WHERE id = ?`).run(includeContent ? 1 : 0, id);
+    const row = this.db.prepare(`SELECT * FROM watched_resources WHERE id = ?`).get(id);
+    return row ? this.mapWatch(row) : null;
   }
   updateWatchedResourceHash(id, hash) {
     this.db.prepare(`UPDATE watched_resources SET last_hash = ?, last_checked_at = ? WHERE id = ?`).run(hash, Date.now(), id);
@@ -731,6 +751,7 @@ var PulseStore = class {
       uri: String(row.uri),
       mode,
       intervalSec: Number(row.interval_sec ?? 15),
+      includeContent: Number(row.include_content ?? 0) === 1,
       lastHash: row.last_hash ? String(row.last_hash) : null,
       lastCheckedAt: row.last_checked_at ? Number(row.last_checked_at) : null,
       enabled: Number(row.enabled) === 1
@@ -794,7 +815,7 @@ function formatDeliveriesBlock(deliveries) {
   ];
   for (const item of deliveries) {
     const payloadText = JSON.stringify(item.payload);
-    const compactPayload = payloadText.length > 1500 ? `${payloadText.slice(0, 1500)}\u2026(truncated)` : payloadText;
+    const compactPayload = payloadText.length > 2500 ? `${payloadText.slice(0, 2500)}\u2026(truncated)` : payloadText;
     const tag = item.priority === "urgent" ? "[URGENT] " : "";
     const countTag = item.coalescedCount && item.coalescedCount > 1 ? `[x${item.coalescedCount}] ` : "";
     lines.push(

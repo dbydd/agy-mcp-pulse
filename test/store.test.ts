@@ -213,6 +213,17 @@ test("store supports minPriority, coalesce burst folding, once auto-disable, and
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE TABLE watched_resources (
+      id TEXT PRIMARY KEY,
+      upstream TEXT NOT NULL,
+      uri TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'auto',
+      interval_sec INTEGER NOT NULL DEFAULT 15,
+      last_hash TEXT,
+      last_checked_at INTEGER,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      UNIQUE(upstream, uri)
+    );
   `);
   legacyDb.close();
 

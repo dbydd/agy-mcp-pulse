@@ -49,12 +49,26 @@ function isAuthError(msg: string): boolean {
   );
 }
 
-function hashResourceResult(res: {
+const MAX_PREVIEW_CHARS = 2000;
+const MAX_JSON_VALUE_CHARS = 4000;
+const RESOURCE_READ_TIMEOUT_MS = 5_000;
+
+interface InspectedResource {
+  hash: string;
+  bytes: number;
+  preview: string;
+  value?: unknown;
+  mimeType?: string;
+  truncated: boolean;
+  empty: boolean;
+}
+
+function inspectResourceResult(res: {
   contents: Array<{ uri: string; mimeType?: string; text?: string; blob?: string }>;
-}): { hash: string; bytes: number; preview: string; mimeType?: string } {
+}): InspectedResource {
   const h = createHash("sha256");
   let totalBytes = 0;
-  let preview = "";
+  let firstText: string | undefined;
   let mimeType: string | undefined;
 
   for (const item of res.contents) {
@@ -64,20 +78,47 @@ function hashResourceResult(res: {
       h.update("text:");
       h.update(item.text);
       totalBytes += Buffer.byteLength(item.text, "utf8");
-      if (!preview) preview = item.text.slice(0, 400);
+      if (firstText === undefined) firstText = item.text;
     } else if (typeof item.blob === "string") {
       h.update("blob:");
       h.update(item.blob);
       totalBytes += Math.floor((item.blob.length * 3) / 4);
-      if (!preview) preview = `[binary blob ${totalBytes} bytes]`;
+      if (firstText === undefined) firstText = `[binary blob ${totalBytes} bytes]`;
     }
   }
-  return {
-    hash: h.digest("hex"),
-    bytes: totalBytes,
-    preview,
-    mimeType,
-  };
+
+  const hash = h.digest("hex");
+  const rawText = firstText ?? "";
+  let value: unknown;
+  let empty = res.contents.length === 0 || rawText.trim().length === 0;
+  let truncated = rawText.length > MAX_PREVIEW_CHARS;
+  const preview = truncated ? rawText.slice(0, MAX_PREVIEW_CHARS) : rawText;
+
+  if (!empty && (rawText.trimStart().startsWith("{") || rawText.trimStart().startsWith("["))) {
+    try {
+      const parsed = JSON.parse(rawText) as unknown;
+      if (Array.isArray(parsed) && parsed.length === 0) {
+        empty = true;
+      } else if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Array.isArray((parsed as { items?: unknown }).items) &&
+        (parsed as { items: unknown[] }).items.length === 0
+      ) {
+        empty = true;
+      }
+      const serialized = JSON.stringify(parsed);
+      if (serialized.length <= MAX_JSON_VALUE_CHARS) {
+        value = parsed;
+        truncated = false;
+      }
+    } catch {
+      // Plain text starting with `{` or `[`.
+    }
+  }
+
+  return { hash, bytes: totalBytes, preview, value, mimeType, truncated, empty };
 }
 
 export class UpstreamManager {
@@ -85,6 +126,7 @@ export class UpstreamManager {
   private workspacePath: string;
   private readonly connections = new Map<string, ActiveConnection>();
   private readonly connecting = new Map<string, Promise<UpstreamPublicInfo>>();
+  private readonly resourceUpdateChains = new Map<string, Promise<void>>();
   private watchTimer: ReturnType<typeof setInterval> | null = null;
   private watchRunning = false;
 
@@ -190,13 +232,32 @@ export class UpstreamManager {
     );
 
     client.setNotificationHandler(ResourceUpdatedNotificationSchema, (n) => {
-      this.store.publishEvent({
-        topic: `upstream.${name}.resource.updated`,
-        source: `upstream:${name}`,
-        priority: "normal",
-        scope: "global",
-        payload: { upstream: name, uri: n.params.uri },
-        dedupeKey: `res-upd:${name}:${n.params.uri}`,
+      const uri = n.params.uri;
+      const watch = this.store.getWatchedResource(name, uri);
+      if (!watch?.includeContent) {
+        // Default keeps notification payload cursor/URI-only for cross-client privacy compatibility
+        // (e.g. codex-pulse / onlyne). Opt in via `includeContent: true` to embed the resource value.
+        this.store.publishEvent({
+          topic: `upstream.${name}.resource.updated`,
+          source: `upstream:${name}`,
+          priority: "normal",
+          scope: "global",
+          payload: { upstream: name, uri },
+          dedupeKey: `res-upd:${name}:${uri}`,
+        });
+        return;
+      }
+
+      const key = `${name}\0${uri}`;
+      const prev = this.resourceUpdateChains.get(key) ?? Promise.resolve();
+      const next = prev
+        .catch(() => undefined)
+        .then(() => this.publishEnrichedResourceUpdate(name, client, uri));
+      this.resourceUpdateChains.set(key, next);
+      void next.finally(() => {
+        if (this.resourceUpdateChains.get(key) === next) {
+          this.resourceUpdateChains.delete(key);
+        }
       });
     });
 
@@ -538,11 +599,64 @@ export class UpstreamManager {
     return await client.callTool({ name: toolName, arguments: args ?? {} });
   }
 
+  private async publishEnrichedResourceUpdate(
+    name: string,
+    client: Client,
+    uri: string,
+  ): Promise<void> {
+    try {
+      const res = await client.readResource({ uri }, { timeout: RESOURCE_READ_TIMEOUT_MS });
+      const info = inspectResourceResult(res);
+      const watch = this.store.getWatchedResource(name, uri);
+      const unchanged = Boolean(watch && watch.lastHash !== null && watch.lastHash === info.hash);
+      if (watch) {
+        this.store.updateWatchedResourceHash(watch.id, info.hash);
+      }
+      if (unchanged || info.empty) {
+        return;
+      }
+      const payload: Record<string, unknown> = {
+        upstream: name,
+        uri,
+        mimeType: info.mimeType ?? null,
+        bytes: info.bytes,
+        hash: info.hash,
+      };
+      if (info.value !== undefined) {
+        payload.value = info.value;
+      } else {
+        payload.preview = info.preview;
+      }
+      if (info.truncated) {
+        payload.truncated = true;
+      }
+      this.store.publishEvent({
+        topic: `upstream.${name}.resource.updated`,
+        source: `upstream:${name}`,
+        priority: "normal",
+        scope: "global",
+        payload,
+        dedupeKey: `res-upd:${name}:${uri}:${info.hash}`,
+      });
+    } catch (err) {
+      const msg = errMessage(err);
+      process.stderr.write(`[mcp-pulse] resource read failed (${name} ${uri}): ${msg}\n`);
+      this.store.publishEvent({
+        topic: `upstream.${name}.resource.read_error`,
+        source: `upstream:${name}`,
+        priority: "normal",
+        scope: "global",
+        payload: { upstream: name, uri, readError: msg },
+      });
+    }
+  }
+
   async watchResource(input: {
     upstream: string;
     uri: string;
     mode?: "auto" | "subscribe" | "poll";
     intervalSec?: number;
+    includeContent?: boolean;
   }) {
     const client = await this.ensureClient(input.upstream);
     const watch = this.store.upsertWatchedResource({
@@ -550,6 +664,7 @@ export class UpstreamManager {
       uri: input.uri,
       mode: input.mode ?? "auto",
       intervalSec: input.intervalSec ?? 15,
+      includeContent: input.includeContent,
       enabled: true,
     });
 
@@ -563,7 +678,7 @@ export class UpstreamManager {
     // Seed baseline hash immediately so the first diff triggers cleanly on actual changes.
     try {
       const snapshot = await client.readResource({ uri: watch.uri });
-      const hashed = hashResourceResult(snapshot);
+      const hashed = inspectResourceResult(snapshot);
       this.store.updateWatchedResourceHash(watch.id, hashed.hash);
     } catch {
       // Ignore baseline read errors (e.g. write-only/lazy resources).
@@ -595,23 +710,27 @@ export class UpstreamManager {
 
         try {
           const res = await active.client.readResource({ uri: watch.uri });
-          const { hash, bytes, preview, mimeType } = hashResourceResult(res);
-          const changed = watch.lastHash !== null && watch.lastHash !== hash;
-          this.store.updateWatchedResourceHash(watch.id, hash);
+          const info = inspectResourceResult(res);
+          const changed = watch.lastHash !== null && watch.lastHash !== info.hash;
+          this.store.updateWatchedResourceHash(watch.id, info.hash);
 
-          if (changed) {
+          if (changed && !info.empty) {
+            const payload: Record<string, unknown> = {
+              upstream: watch.upstream,
+              uri: watch.uri,
+              mimeType: info.mimeType ?? null,
+              bytes: info.bytes,
+              hash: info.hash,
+            };
+            if (info.value !== undefined) payload.value = info.value;
+            else payload.preview = info.preview;
+            if (info.truncated) payload.truncated = true;
             this.store.publishEvent({
               topic: `upstream.${watch.upstream}.resource.changed`,
               source: `upstream:${watch.upstream}`,
               scope: "global",
-              payload: {
-                upstream: watch.upstream,
-                uri: watch.uri,
-                mimeType: mimeType ?? null,
-                bytes,
-                preview,
-              },
-              dedupeKey: `poll:${watch.upstream}:${watch.uri}:${hash}`,
+              payload,
+              dedupeKey: `poll:${watch.upstream}:${watch.uri}:${info.hash}`,
             });
           }
         } catch {

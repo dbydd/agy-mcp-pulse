@@ -355,6 +355,62 @@ test("MCP Pulse stdio server bridges upstreams, prompts, resources, HTTP ingress
     });
     assert.equal(waited.structuredContent.timedOut, false);
     assert.equal(waited.structuredContent.deliveries[0].topic, "upstream.mock-up.resource.updated");
+    // Default watchless/includeContent=false notification stays URI-only for cross-client privacy compatibility.
+    assert.deepEqual(waited.structuredContent.deliveries[0].payload, {
+      upstream: "mock-up",
+      uri: "mock://note",
+    });
+
+    // 5b. With includeContent=true, resource updates embed the fetched JSON/text value,
+    // skip unchanged duplicates, and skip empty inbox payloads.
+    await client.callTool("pulse_resource_watch", {
+      upstream: "mock-up",
+      uri: "mock://note",
+      mode: "subscribe",
+      includeContent: true,
+    });
+    writeFileSync(
+      mockResourceFile,
+      JSON.stringify({ items: [{ cursor: 2, author: "codex", title: "reply" }], cursor: 2 }),
+      "utf8",
+    );
+    await client.callTool("pulse_upstream_call_tool", {
+      upstream: "mock-up",
+      tool: "trigger_update",
+      arguments: {},
+    });
+    const waitedEnriched = await client.callTool("pulse_wait_event", {
+      topicPattern: "upstream.*.resource.*",
+      timeoutSeconds: 5,
+      _sessionId: "cli_main",
+      _rootSessionId: "cli_main",
+    });
+    assert.equal(waitedEnriched.structuredContent.timedOut, false);
+    assert.equal(waitedEnriched.structuredContent.deliveries[0].payload.value.cursor, 2);
+    assert.equal(
+      waitedEnriched.structuredContent.deliveries[0].payload.value.items[0].title,
+      "reply",
+    );
+
+    // Re-emitting with unchanged content or empty items must be suppressed.
+    await client.callTool("pulse_upstream_call_tool", {
+      upstream: "mock-up",
+      tool: "trigger_update",
+      arguments: {},
+    });
+    writeFileSync(mockResourceFile, JSON.stringify({ items: [], cursor: 2 }), "utf8");
+    await client.callTool("pulse_upstream_call_tool", {
+      upstream: "mock-up",
+      tool: "trigger_update",
+      arguments: {},
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    const drainedSuppressed = await client.callTool("pulse_poll_events", {
+      drain: true,
+      _sessionId: "cli_main",
+      _rootSessionId: "cli_main",
+    });
+    assert.equal(drainedSuppressed.structuredContent.deliveries.length, 0);
 
     // 6. Test HTTP ingress -> pulse_wait_event wake.
     await client.callTool("pulse_subscribe", {

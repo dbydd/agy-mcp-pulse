@@ -117,6 +117,7 @@ export interface WatchedResourceRecord {
   uri: string;
   mode: "auto" | "subscribe" | "poll";
   intervalSec: number;
+  includeContent: boolean;
   lastHash: string | null;
   lastCheckedAt: number | null;
   enabled: boolean;
